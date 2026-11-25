@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <span>
 #include <string>
@@ -250,6 +251,50 @@ bool is_safe_directory(const std::wstring& path) {
         return false;
     }
     return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+std::wstring safe_subpath(const std::wstring& anchor, std::wstring_view rel) {
+    if (!is_safe_directory(anchor)) {
+        return {};
+    }
+    std::wstring current = strip_trailing_slashes(anchor);
+    std::size_t pos = 0;
+    while (pos < rel.size()) {
+        while (pos < rel.size() && (rel[pos] == L'\\' || rel[pos] == L'/')) {
+            ++pos;
+        }
+        if (pos >= rel.size()) {
+            break;
+        }
+        const std::size_t next = rel.find_first_of(L"\\/", pos);
+        const std::wstring_view segment =
+            (next == std::wstring_view::npos) ? rel.substr(pos) : rel.substr(pos, next - pos);
+        if (!segment.empty()) {
+            current = join_path(current, segment);
+            if (!is_safe_directory(current)) {
+                return {};
+            }
+        }
+        if (next == std::wstring_view::npos) {
+            break;
+        }
+        pos = next + 1;
+    }
+    return current;
+}
+
+void append_safe_subpaths(const std::wstring& anchor,
+                          std::initializer_list<std::wstring_view> rels,
+                          std::vector<std::wstring>& out_dirs) {
+    if (!is_safe_directory(anchor)) {
+        return;
+    }
+    for (std::wstring_view rel : rels) {
+        std::wstring path = safe_subpath(anchor, rel);
+        if (!path.empty()) {
+            out_dirs.push_back(std::move(path));
+        }
+    }
 }
 
 bool passes_age_filter(uint64_t file_mtime_100ns, uint64_t now_100ns, uint64_t min_age_hours) noexcept {
@@ -509,9 +554,7 @@ wchar_t resolve_logical_drive(std::wstring_view path,
                 best_letter = target.letter;
             }
         }
-        if (best_letter != L'\0') {
-            return best_letter;
-        }
+        return best_letter;
     }
     return extract_drive_letter(std::wstring(path));
 }
@@ -567,11 +610,10 @@ std::unordered_set<std::wstring> scan_user_temp_target(const DriveTarget& drive,
     std::unordered_set<std::wstring> user_temp_keys;
     std::vector<std::wstring> candidates;
     if (path_belongs_to_drive(ctx.config.user_paths.temp_dir, drive.letter, ctx)) {
-        candidates.push_back(ctx.config.user_paths.temp_dir);
+        append_safe_subpaths(ctx.config.user_paths.temp_dir, {L""}, candidates);
     }
     if (path_belongs_to_drive(ctx.config.user_paths.local_appdata, drive.letter, ctx)) {
-        candidates.push_back(join_path(ctx.config.user_paths.local_appdata, L"Temp"));
-        candidates.push_back(join_path(ctx.config.user_paths.local_appdata, L"CrashDumps"));
+        append_safe_subpaths(ctx.config.user_paths.local_appdata, {L"Temp", L"CrashDumps"}, candidates);
     }
 
     CleanupItem item;
@@ -601,13 +643,13 @@ void scan_browser_cache_target(const DriveTarget& drive,
 
     const std::wstring& la = ctx.config.user_paths.local_appdata;
     std::vector<std::wstring> dirs;
-    collect_profile_cache_dirs(join_path(la, L"Google\\Chrome\\User Data"), kChromiumCacheDirs, false, dirs);
-    collect_profile_cache_dirs(join_path(la, L"Microsoft\\Edge\\User Data"), kChromiumCacheDirs, false, dirs);
-    collect_profile_cache_dirs(join_path(la, L"BraveSoftware\\Brave-Browser\\User Data"),
+    collect_profile_cache_dirs(safe_subpath(la, L"Google\\Chrome\\User Data"), kChromiumCacheDirs, false, dirs);
+    collect_profile_cache_dirs(safe_subpath(la, L"Microsoft\\Edge\\User Data"), kChromiumCacheDirs, false, dirs);
+    collect_profile_cache_dirs(safe_subpath(la, L"BraveSoftware\\Brave-Browser\\User Data"),
                                kChromiumCacheDirs, false, dirs);
-    collect_profile_cache_dirs(join_path(la, L"CocCoc\\Browser\\User Data"), kChromiumCacheDirs, false, dirs);
-    collect_profile_cache_dirs(join_path(la, L"Opera Software\\Opera Stable"), kChromiumCacheDirs, true, dirs);
-    collect_profile_cache_dirs(join_path(la, L"Mozilla\\Firefox\\Profiles"), kFirefoxCacheDirs, false, dirs);
+    collect_profile_cache_dirs(safe_subpath(la, L"CocCoc\\Browser\\User Data"), kChromiumCacheDirs, false, dirs);
+    collect_profile_cache_dirs(safe_subpath(la, L"Opera Software\\Opera Stable"), kChromiumCacheDirs, true, dirs);
+    collect_profile_cache_dirs(safe_subpath(la, L"Mozilla\\Firefox\\Profiles"), kFirefoxCacheDirs, false, dirs);
 
     CleanupItem item;
     item.id = "browser_cache_" + std::string(1, static_cast<char>(drive.letter));
@@ -643,23 +685,20 @@ void scan_win_user_cache_target(const DriveTarget& drive,
     if (path_belongs_to_drive(ctx.config.user_paths.local_appdata, drive.letter, ctx)) {
         const std::wstring& la = ctx.config.user_paths.local_appdata;
         std::vector<std::wstring> explorer_files;
-        const DirScanStats explorer_stats =
-            collect_explorer_cache_files(join_path(la, L"Microsoft\\Windows\\Explorer"), explorer_files);
+        const std::wstring explorer_dir = safe_subpath(la, L"Microsoft\\Windows\\Explorer");
+        const DirScanStats explorer_stats = collect_explorer_cache_files(explorer_dir, explorer_files);
         if (explorer_stats.size_bytes > 0) {
             item.size_bytes += explorer_stats.size_bytes;
             item.file_count += explorer_stats.file_count;
             item.target_paths.insert(item.target_paths.end(), explorer_files.begin(), explorer_files.end());
         }
-        dirs.push_back(join_path(la, L"D3DSCache"));
-        dirs.push_back(join_path(la, L"NVIDIA\\DXCache"));
-        dirs.push_back(join_path(la, L"NVIDIA\\GLCache"));
-        dirs.push_back(join_path(la, L"AMD\\DxCache"));
+        append_safe_subpaths(la, {L"D3DSCache", L"NVIDIA\\DXCache", L"NVIDIA\\GLCache", L"AMD\\DxCache"}, dirs);
     }
 
     if (path_belongs_to_drive(ctx.config.user_paths.program_data, drive.letter, ctx)) {
-        dirs.push_back(join_path(ctx.config.user_paths.program_data, L"Microsoft\\Windows\\WER"));
+        append_safe_subpaths(ctx.config.user_paths.program_data, {L"Microsoft\\Windows\\WER"}, dirs);
     } else if (ctx.use_overrides && ctx.config.user_paths.program_data.empty()) {
-        dirs.push_back(join_path(drive.root, L"ProgramData\\Microsoft\\Windows\\WER"));
+        append_safe_subpaths(drive.root, {L"ProgramData\\Microsoft\\Windows\\WER"}, dirs);
     }
 
     scan_unique_directories(dirs, 0, ctx.now_100ns, nullptr, nullptr, item);
@@ -672,10 +711,10 @@ void scan_windows_system_targets(const DriveTarget& drive,
     std::wstring win_dir;
     if (!ctx.config.user_paths.windows_dir.empty()) {
         if (path_belongs_to_drive(ctx.config.user_paths.windows_dir, drive.letter, ctx)) {
-            win_dir = strip_trailing_slashes(ctx.config.user_paths.windows_dir);
+            win_dir = safe_subpath(ctx.config.user_paths.windows_dir, L"");
         }
     } else if (ctx.use_overrides) {
-        win_dir = join_path(drive.root, L"Windows");
+        win_dir = safe_subpath(drive.root, L"Windows");
     }
     if (win_dir.empty()) {
         return;
@@ -698,13 +737,15 @@ void scan_windows_system_targets(const DriveTarget& drive,
         sys_temp.checked = true;
         sys_temp.min_age_hours = kTempMinAgeHours;
 
-        const std::vector<std::wstring> dirs = {join_path(win_dir, L"Temp")};
+        std::vector<std::wstring> dirs;
+        append_safe_subpaths(win_dir, {L"Temp"}, dirs);
         scan_unique_directories(dirs, kTempMinAgeHours, ctx.now_100ns, nullptr, nullptr, sys_temp);
 
         // Emit explicit matched *.log file paths (>= 7d) so cleaner never removes fresh/non-.log files.
         std::vector<std::wstring> old_logs;
-        const DirScanStats log_stats = collect_matching_logs_recursive(
-            join_path(win_dir, L"Logs"), kLogsMinAgeHours, ctx.now_100ns, old_logs);
+        const std::wstring logs_dir = safe_subpath(win_dir, L"Logs");
+        const DirScanStats log_stats =
+            collect_matching_logs_recursive(logs_dir, kLogsMinAgeHours, ctx.now_100ns, old_logs);
         if (log_stats.size_bytes > 0) {
             sys_temp.size_bytes += log_stats.size_bytes;
             sys_temp.file_count += log_stats.file_count;
@@ -727,7 +768,8 @@ void scan_windows_system_targets(const DriveTarget& drive,
         wu.requires_admin = true;
         wu.checked = true;
 
-        const std::vector<std::wstring> dirs = {join_path(win_dir, L"SoftwareDistribution\\Download")};
+        std::vector<std::wstring> dirs;
+        append_safe_subpaths(win_dir, {L"SoftwareDistribution\\Download"}, dirs);
         scan_unique_directories(dirs, 0, ctx.now_100ns, nullptr, nullptr, wu);
         append_if_non_empty(items, std::move(wu));
     }
@@ -740,30 +782,26 @@ void scan_app_cache_target(const DriveTarget& drive,
     std::vector<std::wstring> dirs;
 
     if (path_belongs_to_drive(ctx.config.user_paths.roaming_appdata, drive.letter, ctx)) {
-        const std::wstring& ra = ctx.config.user_paths.roaming_appdata;
-        dirs.push_back(join_path(ra, L"discord\\Cache"));
-        dirs.push_back(join_path(ra, L"discord\\Code Cache"));
-        dirs.push_back(join_path(ra, L"discord\\GPUCache"));
-        dirs.push_back(join_path(ra, L"Code\\Cache"));
-        dirs.push_back(join_path(ra, L"Code\\CachedData"));
-        dirs.push_back(join_path(ra, L"Code\\CachedExtensions"));
+        append_safe_subpaths(
+            ctx.config.user_paths.roaming_appdata,
+            {L"discord\\Cache", L"discord\\Code Cache", L"discord\\GPUCache",
+             L"Code\\Cache", L"Code\\CachedData", L"Code\\CachedExtensions"},
+            dirs);
     }
     if (path_belongs_to_drive(ctx.config.user_paths.local_appdata, drive.letter, ctx)) {
-        const std::wstring& la = ctx.config.user_paths.local_appdata;
-        dirs.push_back(join_path(la, L"Spotify\\Storage"));
-        dirs.push_back(join_path(la, L"Spotify\\Data"));
-        dirs.push_back(join_path(la, L"Steam\\htmlcache"));
-        dirs.push_back(join_path(la, L"Steam\\appcache\\httpcache"));
+        append_safe_subpaths(
+            ctx.config.user_paths.local_appdata,
+            {L"Spotify\\Storage", L"Spotify\\Data", L"Steam\\htmlcache", L"Steam\\appcache\\httpcache"},
+            dirs);
     }
 
-    const std::wstring root_steam = join_path(drive.root, L"Program Files (x86)\\Steam");
-    dirs.push_back(join_path(root_steam, L"htmlcache"));
-    dirs.push_back(join_path(root_steam, L"appcache\\httpcache"));
+    append_safe_subpaths(
+        drive.root,
+        {L"Program Files (x86)\\Steam\\htmlcache", L"Program Files (x86)\\Steam\\appcache\\httpcache"},
+        dirs);
 
     if (path_belongs_to_drive(ctx.host_pf86, drive.letter, ctx)) {
-        const std::wstring env_steam = join_path(ctx.host_pf86, L"Steam");
-        dirs.push_back(join_path(env_steam, L"htmlcache"));
-        dirs.push_back(join_path(env_steam, L"appcache\\httpcache"));
+        append_safe_subpaths(ctx.host_pf86, {L"Steam\\htmlcache", L"Steam\\appcache\\httpcache"}, dirs);
     }
 
     CleanupItem item;
@@ -786,10 +824,8 @@ void scan_drive_root_temp_target(const DriveTarget& drive,
                                  const std::unordered_set<std::wstring>& user_temp_keys,
                                  std::vector<CleanupItem>& items) {
     emit_progress(ctx.on_progress, drive.letter, "Drive Root Temp");
-    const std::vector<std::wstring> dirs = {
-        join_path(drive.root, L"Temp"),
-        join_path(drive.root, L"tmp"),
-    };
+    std::vector<std::wstring> dirs;
+    append_safe_subpaths(drive.root, {L"Temp", L"tmp"}, dirs);
 
     CleanupItem item;
     item.id = "drive_root_temp_" + std::string(1, static_cast<char>(drive.letter));
@@ -815,7 +851,12 @@ void scan_downloads_installers_target(const DriveTarget& drive,
         return;
     }
 
-    const DirScanStats stats = scan_old_installers(ctx.config.user_paths.downloads_dir, ctx.now_100ns);
+    const std::wstring dl_dir = safe_subpath(ctx.config.user_paths.downloads_dir, L"");
+    if (dl_dir.empty()) {
+        return;
+    }
+
+    const DirScanStats stats = scan_old_installers(dl_dir, ctx.now_100ns);
     if (stats.size_bytes == 0) {
         return;
     }
@@ -832,7 +873,7 @@ void scan_downloads_installers_target(const DriveTarget& drive,
     item.checked = false;
     item.size_bytes = stats.size_bytes;
     item.file_count = stats.file_count;
-    item.target_paths.push_back(strip_trailing_slashes(ctx.config.user_paths.downloads_dir));
+    item.target_paths.push_back(dl_dir);
     item.top_level_only = true;
     item.min_age_hours = 24ULL * 30ULL;
     item.min_file_bytes = kInstallerMinBytes;
@@ -846,13 +887,13 @@ void scan_dev_pkg_cache_target(const DriveTarget& drive,
     emit_progress(ctx.on_progress, drive.letter, "Package Manager Caches");
     std::vector<std::wstring> dirs;
     if (path_belongs_to_drive(ctx.config.user_paths.local_appdata, drive.letter, ctx)) {
-        const std::wstring& la = ctx.config.user_paths.local_appdata;
-        dirs.push_back(join_path(la, L"pip\\cache"));
-        dirs.push_back(join_path(la, L"npm-cache"));
-        dirs.push_back(join_path(la, L"Yarn\\Cache"));
+        append_safe_subpaths(
+            ctx.config.user_paths.local_appdata,
+            {L"pip\\cache", L"npm-cache", L"Yarn\\Cache"},
+            dirs);
     }
     if (path_belongs_to_drive(ctx.config.user_paths.roaming_appdata, drive.letter, ctx)) {
-        dirs.push_back(join_path(ctx.config.user_paths.roaming_appdata, L"npm-cache"));
+        append_safe_subpaths(ctx.config.user_paths.roaming_appdata, {L"npm-cache"}, dirs);
     }
 
     CleanupItem item;
@@ -874,7 +915,10 @@ void scan_windows_old_target(const DriveTarget& drive,
                              const ScanContext& ctx,
                              std::vector<CleanupItem>& items) {
     emit_progress(ctx.on_progress, drive.letter, "Windows.old");
-    const std::wstring windows_old_path = join_path(drive.root, L"Windows.old");
+    const std::wstring windows_old_path = safe_subpath(drive.root, L"Windows.old");
+    if (windows_old_path.empty()) {
+        return;
+    }
     const DirScanStats stats = scan_directory_recursive(windows_old_path, 0, ctx.now_100ns);
     if (stats.size_bytes == 0) {
         return;
@@ -892,7 +936,7 @@ void scan_windows_old_target(const DriveTarget& drive,
     item.checked = false;
     item.size_bytes = stats.size_bytes;
     item.file_count = stats.file_count;
-    item.target_paths.push_back(strip_trailing_slashes(windows_old_path));
+    item.target_paths.push_back(windows_old_path);
     items.push_back(std::move(item));
 }
 

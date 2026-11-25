@@ -329,6 +329,48 @@ TEST(ScannerSafety, SkipsDirectoryJunctionsAndNeverCountsProtectedTargets) {
     (void)query_recycle_bin_bytes(L'C');
 }
 
+TEST(ScannerSafety, SkipsIntermediateDirectoryJunctionsInMultiSegmentPaths) {
+    SandboxDir sandbox(L"intermediate_junction");
+    const uint64_t now = get_current_filetime_100ns();
+    const uint64_t mtime = now - (5ULL * kTicksPerHour);
+
+    const std::wstring drive_c = join_path(sandbox.path(), L"DriveC");
+    const std::wstring local_app = join_path(drive_c, L"LocalAppData");
+    const std::wstring win_dir = join_path(drive_c, L"Windows");
+    const std::wstring protected_dir = join_path(sandbox.path(), L"ProtectedTarget");
+
+    // Populate ProtectedTarget with layouts matching Edge (under User Data), Steam htmlcache, and Windows Update cache.
+    ASSERT_TRUE(create_sized_file(join_path(protected_dir, L"User Data\\Default\\Cache\\secret_edge.bin"), 8192ULL, mtime, false));
+    ASSERT_TRUE(create_sized_file(join_path(protected_dir, L"htmlcache\\secret_steam.bin"), 6144ULL, mtime, false));
+    ASSERT_TRUE(create_sized_file(join_path(protected_dir, L"Download\\secret_wu.bin"), 5120ULL, mtime, false));
+
+    // Place junctions at INTERMEDIATE segments (not the final leaf or User Data directories).
+    const std::wstring edge_root = join_path(local_app, L"Microsoft\\Edge");
+    const std::wstring steam_root = join_path(drive_c, L"Program Files (x86)\\Steam");
+    const std::wstring soft_dist = join_path(win_dir, L"SoftwareDistribution");
+
+    ASSERT_TRUE(create_directory_junction(edge_root, protected_dir));
+    ASSERT_TRUE(create_directory_junction(steam_root, protected_dir));
+    ASSERT_TRUE(create_directory_junction(soft_dist, protected_dir));
+    ASSERT_TRUE(is_reparse_point(GetFileAttributesW(edge_root.c_str())));
+    ASSERT_TRUE(is_reparse_point(GetFileAttributesW(steam_root.c_str())));
+    ASSERT_TRUE(is_reparse_point(GetFileAttributesW(soft_dist.c_str())));
+
+    ScanConfig cfg;
+    cfg.selected_drives = {L'C'};
+    cfg.drive_roots_override = {drive_c};
+    cfg.user_paths.local_appdata = local_app;
+    cfg.user_paths.windows_dir = win_dir;
+    cfg.now_filetime_100ns = now;
+    cfg.recycle_query = [](wchar_t) -> uint64_t { return 0ULL; };
+
+    const std::vector<CleanupItem> items = scan_cleanup_targets(cfg);
+    EXPECT_TRUE(find_item_by_id(items, "browser_cache_C") == nullptr);
+    EXPECT_TRUE(find_item_by_id(items, "app_cache_C") == nullptr);
+    EXPECT_TRUE(find_item_by_id(items, "win_update_cache_C") == nullptr);
+    EXPECT_TRUE(GetFileAttributesW(join_path(protected_dir, L"User Data\\Default\\Cache\\secret_edge.bin").c_str()) != INVALID_FILE_ATTRIBUTES);
+}
+
 TEST(ScannerAgeAndDedup, EnforcesTwoHourAgeFilterAndDeduplicatesOverlappingTempPaths) {
     SandboxDir sandbox(L"temp_age");
     const uint64_t now = get_current_filetime_100ns();
@@ -651,4 +693,45 @@ TEST(ScannerDrivesAndDefaults, AppliesTierDefaultsAdminFlagsWindowsOldAndDriveFi
         EXPECT_TRUE(find_item_by_id(items_only_d, std::string("windows_old_") + static_cast<char>(virt_c)) == nullptr);
         EXPECT_TRUE(find_item_by_id(items_only_d, std::string("dev_pkg_cache_") + static_cast<char>(virt_d)) == nullptr);
     }
+}
+
+TEST(ScannerDrivesAndDefaults, DriveRootsOverrideDoesNotLeakSiblingPhysicalPaths) {
+    SandboxDir sandbox(L"override_isolation");
+    const uint64_t now = get_current_filetime_100ns();
+    const wchar_t phys_drive = extract_drive_letter(sandbox.path());
+    ASSERT_TRUE(phys_drive != L'\0');
+    const std::string phys_suffix(1, static_cast<char>(phys_drive));
+
+    const std::wstring drive_c = join_path(sandbox.path(), L"DriveC");
+    const std::wstring drive_d = join_path(sandbox.path(), L"DriveD");
+    ASSERT_TRUE(create_directories_recursive(drive_c));
+
+    // Create sibling folders outside drive_c that share the same physical drive letter (phys_drive).
+    const std::wstring outside_downloads = join_path(drive_d, L"Downloads");
+    const std::wstring outside_local = join_path(drive_d, L"LocalAppData");
+    const std::wstring outside_roaming = join_path(drive_d, L"RoamingAppData");
+    const std::wstring outside_win = join_path(drive_d, L"Windows");
+
+    ASSERT_TRUE(create_sized_file(join_path(outside_downloads, L"d_old.iso"), 60ULL * kMiB, now - (45ULL * kTicksPerDay), true));
+    ASSERT_TRUE(create_sized_file(join_path(outside_local, L"pip\\cache\\pkg.whl"), 1200ULL, now - (5ULL * kTicksPerHour), false));
+    ASSERT_TRUE(create_sized_file(join_path(outside_roaming, L"Code\\Cache\\vc.bin"), 500ULL, now - (5ULL * kTicksPerHour), false));
+    ASSERT_TRUE(create_sized_file(join_path(outside_win, L"Temp\\wtmp.tmp"), 1000ULL, now - (5ULL * kTicksPerHour), false));
+
+    // Select phys_drive mapped solely to drive_c; outside paths on the same physical drive must be excluded.
+    ScanConfig cfg;
+    cfg.selected_drives = {phys_drive};
+    cfg.drive_roots_override = {drive_c};
+    cfg.user_paths.downloads_dir = outside_downloads;
+    cfg.user_paths.local_appdata = outside_local;
+    cfg.user_paths.roaming_appdata = outside_roaming;
+    cfg.user_paths.windows_dir = outside_win;
+    cfg.now_filetime_100ns = now;
+    cfg.recycle_query = [](wchar_t) -> uint64_t { return 0ULL; };
+
+    const std::vector<CleanupItem> items = scan_cleanup_targets(cfg);
+    EXPECT_TRUE(find_item_by_id(items, "downloads_installers_" + phys_suffix) == nullptr);
+    EXPECT_TRUE(find_item_by_id(items, "dev_pkg_cache_" + phys_suffix) == nullptr);
+    EXPECT_TRUE(find_item_by_id(items, "app_cache_" + phys_suffix) == nullptr);
+    EXPECT_TRUE(find_item_by_id(items, "win_sys_temp_" + phys_suffix) == nullptr);
+    EXPECT_TRUE(items.empty());
 }
