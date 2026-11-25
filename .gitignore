@@ -1,0 +1,8 @@
+.worktrees
+.superpowers
+build/
+dist/
+*.exe
+*.o
+*.obj
+*.log
