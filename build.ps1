@@ -85,7 +85,8 @@ try {
     New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
     $AppExe = Join-Path $DistDir "DiskSweep.exe"
     $AppSources = @() + $CoreSources + @($MainSource)
-    $AppCompileArgs = @() + $CommonFlags + $AppSources + @("-o", $AppExe) + $LinkFlags
+    $AppLinkFlags = @("-s") + $LinkFlags
+    $AppCompileArgs = @() + $CommonFlags + $AppSources + @("-o", $AppExe) + $AppLinkFlags
 
     Write-Host "Building DiskSweep.exe..."
     & $Compiler @AppCompileArgs

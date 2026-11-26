@@ -14,8 +14,6 @@
 #endif
 #include <windows.h>
 
-#include <conio.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -36,7 +34,6 @@ constexpr int kDefaultConsoleWidth = 80;
 constexpr int kMinConsoleRows = 18;
 constexpr int kMaxConsoleRows = 40;
 constexpr int kDefaultConsoleRows = 25;
-constexpr std::size_t kMaxDetailPaths = 12;
 constexpr const char* kAppVersion = "1.0.0";
 
 constexpr const char* kAnsiReset = "\x1b[0m";
@@ -417,6 +414,10 @@ public:
         finish_line();
     }
 
+    std::size_t line_count() const noexcept {
+        return line_count_;
+    }
+
     std::string take() {
         if (theme_.ansi) {
             buf_.append("\x1b[J");
@@ -448,10 +449,12 @@ private:
             buf_.append("\x1b[K");
         }
         buf_.push_back('\n');
+        ++line_count_;
     }
 
     const ConsoleTheme& theme_;
     std::string buf_;
+    std::size_t line_count_ = 0;
 };
 
 void write_console_text(const std::string& utf8_text) {
@@ -513,12 +516,31 @@ void render_screen(const ConsoleTheme& theme, const std::string& frame, bool ful
 }
 
 RawKey read_raw_key() {
-    const std::wint_t first = static_cast<std::wint_t>(_getwch());
-    if (first == 0 || first == 0xE0) {
-        const std::wint_t second = static_cast<std::wint_t>(_getwch());
-        return translate_wch_pair(first, second);
+    const HANDLE in_handle = GetStdHandle(STD_INPUT_HANDLE);
+    if (in_handle == INVALID_HANDLE_VALUE || in_handle == nullptr) {
+        return RawKey::escape;
     }
-    return translate_wch_pair(first, 0);
+
+    for (;;) {
+        INPUT_RECORD record{};
+        DWORD events_read = 0;
+        if (ReadConsoleInputW(in_handle, &record, 1, &events_read) == 0 || events_read == 0) {
+            return RawKey::escape;
+        }
+        if (record.EventType != KEY_EVENT || record.Event.KeyEvent.bKeyDown == FALSE) {
+            continue;
+        }
+        const RawKey mapped = translate_console_key_event(
+            record.Event.KeyEvent.wVirtualKeyCode,
+            record.Event.KeyEvent.uChar.UnicodeChar);
+        if (mapped != RawKey::none) {
+            return mapped;
+        }
+    }
+}
+
+std::string format_more_paths_line(std::size_t extra, Language lang) {
+    return "... (+" + std::to_string(extra) + (lang == Language::vi ? " mục khác)" : " more)");
 }
 
 void add_app_header(FrameBuilder& fb, const ConsoleTheme& theme, const Strings& s, bool elevated) {
@@ -817,13 +839,33 @@ void show_detail_modal(const ConsoleSession& session,
 
         fb.add_row(theme.color(kAnsiBold, s.details_drive_label) + drive_val);
         fb.add_row(theme.color(kAnsiBold, s.details_tier_label) + tier_str);
-        fb.add_row(theme.color(kAnsiBold, s.details_files_label) + std::to_string(item.file_count));
+        fb.add_row(theme.color(kAnsiBold, s.details_files_label) + format_detail_file_count(item));
         fb.add_row(theme.color(kAnsiBold, s.details_size_label) + format_bytes(item.size_bytes));
         fb.add_sep(s.details_paths_label);
 
-        const std::vector<std::string> paths = format_detail_paths(item, kMaxDetailPaths, lang);
-        for (const std::string& path : paths) {
-            fb.add_wrapped_row("  " + path);
+        const std::size_t max_paths = compute_detail_path_limit(theme.rows);
+        if (item.target_paths.empty()) {
+            for (const std::string& path : format_detail_paths(item, max_paths, lang)) {
+                fb.add_wrapped_row("  " + path);
+            }
+        } else {
+            const std::size_t total_paths = item.target_paths.size();
+            const std::size_t row_cap = (theme.rows > 4) ? static_cast<std::size_t>(theme.rows - 4) : 1U;
+            std::size_t shown = 0;
+            for (std::size_t i = 0; i < total_paths && i < max_paths; ++i) {
+                const std::string utf8_path = "  " + wide_to_utf8(item.target_paths[i]);
+                FrameBuilder probe(theme);
+                probe.add_wrapped_row(utf8_path);
+                const std::size_t need_more_line = (i + 1U < total_paths) ? 1U : 0U;
+                if (shown > 0 && fb.line_count() + probe.line_count() + need_more_line > row_cap) {
+                    break;
+                }
+                fb.add_wrapped_row(utf8_path);
+                ++shown;
+            }
+            if (total_paths > shown) {
+                fb.add_wrapped_row("  " + format_more_paths_line(total_paths - shown, lang));
+            }
         }
 
         fb.add_sep();
@@ -1213,7 +1255,7 @@ void show_summary_screen(const ConsoleSession& session,
     }
 }
 
-bool wait_empty_scan_prompt(const ConsoleSession& session, Language& lang, bool elevated) {
+bool wait_empty_scan_prompt(const ConsoleSession& session, Language& lang, bool elevated, bool exit_on_enter) {
     bool first_draw = true;
     for (;;) {
         const ConsoleTheme theme = detect_console_theme(session);
@@ -1225,7 +1267,7 @@ bool wait_empty_scan_prompt(const ConsoleSession& session, Language& lang, bool 
         fb.add_wrapped_row(s.scan_complete_empty, kAnsiGreen);
         fb.add_row("");
         fb.add_sep();
-        fb.add_wrapped_row(s.press_enter_continue, kAnsiDim);
+        fb.add_wrapped_row(exit_on_enter ? s.press_enter_exit : s.press_enter_continue, kAnsiDim);
         fb.add_bottom();
         render_screen(theme, fb.take(), first_draw);
         first_draw = false;
@@ -1242,6 +1284,49 @@ bool wait_empty_scan_prompt(const ConsoleSession& session, Language& lang, bool 
             default:
                 break;
         }
+    }
+}
+
+RawKey translate_unicode_char(wchar_t ch) noexcept {
+    switch (ch) {
+        case L' ':
+            return RawKey::space;
+        case L'\r':
+        case L'\n':
+            return RawKey::enter;
+        case 27:
+        case 3:
+            return RawKey::escape;
+        case L'a':
+        case L'A':
+            return RawKey::key_a;
+        case L'd':
+        case L'D':
+            return RawKey::key_d;
+        case L'j':
+        case L'J':
+            return RawKey::key_j;
+        case L'k':
+        case L'K':
+            return RawKey::key_k;
+        case L'l':
+        case L'L':
+            return RawKey::key_l;
+        case L'n':
+        case L'N':
+            return RawKey::key_n;
+        case L'q':
+        case L'Q':
+            return RawKey::key_q;
+        case L'y':
+        case L'Y':
+            return RawKey::key_y;
+        case L'1':
+            return RawKey::digit_1;
+        case L'2':
+            return RawKey::digit_2;
+        default:
+            return RawKey::none;
     }
 }
 
@@ -1536,6 +1621,18 @@ SelectionTotals compute_selected_totals(const std::vector<CleanupItem>& items) n
     return totals;
 }
 
+std::size_t compute_detail_path_limit(int console_rows) noexcept {
+    const int clamped = clamp_console_rows(console_rows);
+    return (clamped > 17) ? static_cast<std::size_t>(clamped - 17) : 1U;
+}
+
+std::string format_detail_file_count(const CleanupItem& item) {
+    if (item.method == CleanMethod::empty_recycle_bin && item.file_count == 0) {
+        return "-";
+    }
+    return std::to_string(item.file_count);
+}
+
 std::vector<std::string> format_detail_paths(const CleanupItem& item, std::size_t max_items, Language lang) {
     const Strings& s = get_strings(lang);
     if (item.target_paths.empty()) {
@@ -1555,14 +1652,37 @@ std::vector<std::string> format_detail_paths(const CleanupItem& item, std::size_
         lines.push_back(wide_to_utf8(item.target_paths[i]));
     }
     if (item.target_paths.size() > shown) {
-        const std::size_t extra = item.target_paths.size() - shown;
-        lines.push_back("... (+" + std::to_string(extra) +
-                        (lang == Language::vi ? " mục khác)" : " more)"));
+        lines.push_back(format_more_paths_line(item.target_paths.size() - shown, lang));
     }
     return lines;
 }
 
+RawKey translate_console_key_event(std::uint16_t virtual_key, wchar_t unicode_char) noexcept {
+    switch (virtual_key) {
+        case VK_UP:
+            return RawKey::up;
+        case VK_DOWN:
+            return RawKey::down;
+        case VK_PRIOR:
+            return RawKey::page_up;
+        case VK_NEXT:
+            return RawKey::page_down;
+        case VK_ESCAPE:
+            return RawKey::escape;
+        case VK_RETURN:
+            return RawKey::enter;
+        case VK_SPACE:
+            return RawKey::space;
+        default:
+            break;
+    }
+    return translate_unicode_char(unicode_char);
+}
+
 RawKey translate_wch_pair(std::wint_t first, std::wint_t second) noexcept {
+    if (first == static_cast<std::wint_t>(WEOF)) {
+        return RawKey::none;
+    }
     if (first == 0 || first == 0xE0) {
         switch (second) {
             case 72:
@@ -1578,46 +1698,7 @@ RawKey translate_wch_pair(std::wint_t first, std::wint_t second) noexcept {
         }
     }
 
-    switch (first) {
-        case L' ':
-            return RawKey::space;
-        case L'\r':
-        case L'\n':
-            return RawKey::enter;
-        case 27:
-        case 3:
-            return RawKey::escape;
-        case L'a':
-        case L'A':
-            return RawKey::key_a;
-        case L'd':
-        case L'D':
-            return RawKey::key_d;
-        case L'j':
-        case L'J':
-            return RawKey::key_j;
-        case L'k':
-        case L'K':
-            return RawKey::key_k;
-        case L'l':
-        case L'L':
-            return RawKey::key_l;
-        case L'n':
-        case L'N':
-            return RawKey::key_n;
-        case L'q':
-        case L'Q':
-            return RawKey::key_q;
-        case L'y':
-        case L'Y':
-            return RawKey::key_y;
-        case L'1':
-            return RawKey::digit_1;
-        case L'2':
-            return RawKey::digit_2;
-        default:
-            return RawKey::none;
-    }
+    return translate_unicode_char(static_cast<wchar_t>(first));
 }
 
 AppCommand detect_app_command(const std::vector<std::wstring>& args) noexcept {
@@ -1747,7 +1828,7 @@ int run_tui(const CliOptions& opts) {
         apply_preselected_ids(items, opts.preselected_item_ids);
 
         if (items.empty()) {
-            const bool retry = wait_empty_scan_prompt(session, lang, elevated);
+            const bool retry = wait_empty_scan_prompt(session, lang, elevated, skip_drive_picker);
             if (!retry || skip_drive_picker) {
                 return 0;
             }

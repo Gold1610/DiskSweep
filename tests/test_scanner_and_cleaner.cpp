@@ -1081,3 +1081,32 @@ TEST(CleanerHooks, InvokesRecycleBinAndCleanmgrHooksCleanly) {
         }
     }
 }
+
+TEST(CleanerSafety, RejectsDriveRootsAndBareSlashPaths) {
+    EXPECT_TRUE(is_drive_root_path(L"\\"));
+    EXPECT_TRUE(is_drive_root_path(L"/"));
+    EXPECT_TRUE(is_drive_root_path(L"\\\\"));
+    EXPECT_TRUE(is_drive_root_path(L"///"));
+    EXPECT_TRUE(is_drive_root_path(L"C:\\"));
+    EXPECT_TRUE(is_drive_root_path(L"c:"));
+    EXPECT_TRUE(is_drive_root_path(L"\\\\?\\C:\\"));
+    EXPECT_TRUE(is_drive_root_path(L"\\\\?\\c:"));
+
+    EXPECT_FALSE(is_drive_root_path(L""));
+    EXPECT_FALSE(is_drive_root_path(L"C:\\Temp"));
+    EXPECT_FALSE(is_drive_root_path(L"C:\\Temp\\"));
+    EXPECT_FALSE(is_drive_root_path(L"\\\\?\\C:\\Temp"));
+
+    CleanupItem dangerous;
+    dangerous.id = "dangerous_roots";
+    dangerous.drive_letter = L'C';
+    dangerous.method = CleanMethod::delete_contents;
+    dangerous.checked = true;
+    dangerous.target_paths = {L"\\", L"/", L"///", L"C:\\", L"D:", L"\\\\?\\C:\\"};
+
+    const CleanSummary summary = clean_selected_items({dangerous}, CleanHooks{});
+    EXPECT_EQ(summary.bytes_freed, 0ULL);
+    EXPECT_EQ(summary.files_deleted, 0ULL);
+    EXPECT_EQ(summary.files_skipped, 0ULL);
+    EXPECT_TRUE(summary.warnings.empty());
+}

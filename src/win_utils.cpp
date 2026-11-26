@@ -33,6 +33,26 @@ struct HandleCloser {
 using UniqueCoTaskStr = std::unique_ptr<wchar_t, CoTaskMemDeleter>;
 using UniqueHandle = std::unique_ptr<void, HandleCloser>;
 
+class ScopedComInit {
+public:
+    explicit ScopedComInit(DWORD coinit) noexcept
+        : hr_(CoInitializeEx(nullptr, coinit)) {}
+
+    ~ScopedComInit() {
+        if (hr_ == S_OK || hr_ == S_FALSE) {
+            CoUninitialize();
+        }
+    }
+
+    ScopedComInit(const ScopedComInit&) = delete;
+    ScopedComInit& operator=(const ScopedComInit&) = delete;
+    ScopedComInit(ScopedComInit&&) = delete;
+    ScopedComInit& operator=(ScopedComInit&&) = delete;
+
+private:
+    HRESULT hr_ = E_FAIL;
+};
+
 wchar_t to_upper_ascii_letter(wchar_t ch) noexcept {
     if (ch >= L'A' && ch <= L'Z') {
         return ch;
@@ -66,6 +86,14 @@ std::wstring strip_trailing_slashes(std::wstring path) {
         path.pop_back();
     }
     return path;
+}
+
+template <typename FallbackFn>
+std::wstring resolve_path_with_override(const std::wstring& override_path, FallbackFn&& fallback) {
+    if (!override_path.empty()) {
+        return strip_trailing_slashes(override_path);
+    }
+    return fallback();
 }
 
 std::wstring get_known_folder_path(REFKNOWNFOLDERID folder_id) {
@@ -284,40 +312,33 @@ bool is_process_elevated() {
 UserPaths resolve_user_paths(const UserPaths& overrides) {
     UserPaths resolved;
 
-    resolved.local_appdata = !overrides.local_appdata.empty()
-                                 ? overrides.local_appdata
-                                 : get_known_folder_path(FOLDERID_LocalAppData);
-    if (resolved.local_appdata.empty()) {
-        resolved.local_appdata = get_env_var(L"LOCALAPPDATA");
-    }
+    resolved.local_appdata = resolve_path_with_override(overrides.local_appdata, [] {
+        std::wstring path = get_known_folder_path(FOLDERID_LocalAppData);
+        return path.empty() ? get_env_var(L"LOCALAPPDATA") : path;
+    });
 
-    resolved.roaming_appdata = !overrides.roaming_appdata.empty()
-                                   ? overrides.roaming_appdata
-                                   : get_known_folder_path(FOLDERID_RoamingAppData);
-    if (resolved.roaming_appdata.empty()) {
-        resolved.roaming_appdata = get_env_var(L"APPDATA");
-    }
+    resolved.roaming_appdata = resolve_path_with_override(overrides.roaming_appdata, [] {
+        std::wstring path = get_known_folder_path(FOLDERID_RoamingAppData);
+        return path.empty() ? get_env_var(L"APPDATA") : path;
+    });
 
-    resolved.temp_dir = !overrides.temp_dir.empty() ? overrides.temp_dir : get_win_temp_dir();
+    resolved.temp_dir = resolve_path_with_override(overrides.temp_dir, get_win_temp_dir);
 
-    resolved.downloads_dir = !overrides.downloads_dir.empty()
-                                 ? overrides.downloads_dir
-                                 : get_known_folder_path(FOLDERID_Downloads);
-    if (resolved.downloads_dir.empty()) {
-        const std::wstring profile = get_env_var(L"USERPROFILE");
-        if (!profile.empty()) {
-            resolved.downloads_dir = profile + L"\\Downloads";
+    resolved.downloads_dir = resolve_path_with_override(overrides.downloads_dir, [] {
+        std::wstring path = get_known_folder_path(FOLDERID_Downloads);
+        if (!path.empty()) {
+            return path;
         }
-    }
+        const std::wstring profile = get_env_var(L"USERPROFILE");
+        return profile.empty() ? std::wstring{} : (profile + L"\\Downloads");
+    });
 
-    resolved.program_data = !overrides.program_data.empty()
-                                ? overrides.program_data
-                                : get_known_folder_path(FOLDERID_ProgramData);
-    if (resolved.program_data.empty()) {
-        resolved.program_data = get_env_var(L"ProgramData");
-    }
+    resolved.program_data = resolve_path_with_override(overrides.program_data, [] {
+        std::wstring path = get_known_folder_path(FOLDERID_ProgramData);
+        return path.empty() ? get_env_var(L"ProgramData") : path;
+    });
 
-    resolved.windows_dir = !overrides.windows_dir.empty() ? overrides.windows_dir : get_win_directory();
+    resolved.windows_dir = resolve_path_with_override(overrides.windows_dir, get_win_directory);
 
     return resolved;
 }
@@ -443,6 +464,7 @@ bool relaunch_as_admin(const CliOptions& opts, DWORD& out_error) {
     }
 
     const std::wstring args = build_uac_args(opts);
+    const ScopedComInit com_init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);

@@ -2,6 +2,14 @@
 #include "tui.hpp"
 #include "types.hpp"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <cwchar>
 #include <limits>
 #include <string>
@@ -194,6 +202,25 @@ TEST(TuiDetails, FormatsCappedPathsAndRecycleBinFallback) {
     const std::vector<std::string> capped_vi = format_detail_paths(logs, 12, Language::vi);
     ASSERT_EQ(capped_vi.size(), 13U);
     EXPECT_TRUE(capped_vi[12].find("(+3") != std::string::npos);
+
+    EXPECT_EQ(compute_detail_path_limit(10), 1U);
+    EXPECT_EQ(compute_detail_path_limit(18), 1U);
+    EXPECT_EQ(compute_detail_path_limit(25), 8U);
+    EXPECT_EQ(compute_detail_path_limit(40), 23U);
+    EXPECT_EQ(compute_detail_path_limit(80), 23U);
+
+    // Ensure adaptive path limit fits inside 18-row and 25-row consoles cleanly
+    // (12 chrome lines max incl. wrapped desc + paths + 1 "... (+N more)" + 3 footer lines <= rows - 1).
+    const std::size_t lines_18 = 12U + format_detail_paths(logs, compute_detail_path_limit(18), Language::en).size() + 3U;
+    const std::size_t lines_25 = 12U + format_detail_paths(logs, compute_detail_path_limit(25), Language::en).size() + 3U;
+    EXPECT_TRUE(lines_18 <= 17U);
+    EXPECT_TRUE(lines_25 <= 24U);
+
+    EXPECT_EQ(format_detail_file_count(rb), std::string("-"));
+    rb.file_count = 42;
+    EXPECT_EQ(format_detail_file_count(rb), std::string("42"));
+    logs.file_count = 0;
+    EXPECT_EQ(format_detail_file_count(logs), std::string("0"));
 }
 
 TEST(TuiInputAndCli, TranslatesExtendedKeysAndDetectsHelpVersionCommands) {
@@ -203,6 +230,7 @@ TEST(TuiInputAndCli, TranslatesExtendedKeysAndDetectsHelpVersionCommands) {
     EXPECT_EQ(translate_wch_pair(0, 80), RawKey::down);
     EXPECT_EQ(translate_wch_pair(0xE0, 73), RawKey::page_up);
     EXPECT_EQ(translate_wch_pair(0xE0, 81), RawKey::page_down);
+    EXPECT_EQ(translate_wch_pair(static_cast<std::wint_t>(WEOF), 0), RawKey::none);
     EXPECT_EQ(translate_wch_pair(L' '), RawKey::space);
     EXPECT_EQ(translate_wch_pair(L'\r'), RawKey::enter);
     EXPECT_EQ(translate_wch_pair(27), RawKey::escape);
@@ -216,6 +244,22 @@ TEST(TuiInputAndCli, TranslatesExtendedKeysAndDetectsHelpVersionCommands) {
     EXPECT_EQ(translate_wch_pair(L'y'), RawKey::key_y);
     EXPECT_EQ(translate_wch_pair(L'1'), RawKey::digit_1);
     EXPECT_EQ(translate_wch_pair(L'2'), RawKey::digit_2);
+
+    EXPECT_EQ(translate_console_key_event(VK_UP, 0), RawKey::up);
+    EXPECT_EQ(translate_console_key_event(VK_DOWN, 0), RawKey::down);
+    EXPECT_EQ(translate_console_key_event(VK_PRIOR, 0), RawKey::page_up);
+    EXPECT_EQ(translate_console_key_event(VK_NEXT, 0), RawKey::page_down);
+    EXPECT_EQ(translate_console_key_event(VK_ESCAPE, 0), RawKey::escape);
+    EXPECT_EQ(translate_console_key_event(VK_RETURN, 0), RawKey::enter);
+    EXPECT_EQ(translate_console_key_event(VK_SPACE, 0), RawKey::space);
+    EXPECT_EQ(translate_console_key_event(0, L'\x00E0'), RawKey::none);
+    EXPECT_EQ(translate_console_key_event(VK_PACKET, L'\x00E0'), RawKey::none);
+    EXPECT_EQ(translate_console_key_event(VK_SHIFT, 0), RawKey::none);
+    EXPECT_EQ(translate_console_key_event('L', L'l'), RawKey::key_l);
+    EXPECT_EQ(translate_console_key_event('A', L'A'), RawKey::key_a);
+    EXPECT_EQ(translate_console_key_event('1', L'1'), RawKey::digit_1);
+    EXPECT_EQ(translate_console_key_event('2', L'2'), RawKey::digit_2);
+    EXPECT_EQ(translate_console_key_event('C', 3), RawKey::escape);
 
     EXPECT_EQ(detect_app_command({}), AppCommand::run_tui);
     EXPECT_EQ(detect_app_command({L"--lang=vi"}), AppCommand::run_tui);

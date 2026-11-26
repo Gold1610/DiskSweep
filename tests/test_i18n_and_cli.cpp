@@ -278,16 +278,31 @@ TEST(WinUtilsEnvironment, ResolvesUserPathsAndRestoresConsoleSession) {
     EXPECT_FALSE(resolved.program_data.empty());
     EXPECT_FALSE(resolved.windows_dir.empty());
 
+    UserPaths partial_overrides;
+    partial_overrides.local_appdata = L"C:\\Custom\\Local";
+    partial_overrides.downloads_dir = L"D:\\Custom\\Tải xuống";
+    const UserPaths partial_merged = resolve_user_paths(partial_overrides);
+    EXPECT_EQ(partial_merged.local_appdata, partial_overrides.local_appdata);
+    EXPECT_EQ(partial_merged.downloads_dir, partial_overrides.downloads_dir);
+    EXPECT_FALSE(partial_merged.roaming_appdata.empty());
+    EXPECT_FALSE(partial_merged.temp_dir.empty());
+    EXPECT_FALSE(partial_merged.program_data.empty());
+    EXPECT_FALSE(partial_merged.windows_dir.empty());
+
     UserPaths overrides;
-    overrides.local_appdata = L"C:\\Custom\\Local";
-    overrides.downloads_dir = L"D:\\Custom\\Tải xuống";
+    overrides.local_appdata = L"C:\\Custom\\Local\\";
+    overrides.roaming_appdata = L"C:\\Custom\\Roaming///";
+    overrides.temp_dir = L"D:\\Temp Folder\\";
+    overrides.downloads_dir = L"D:\\";
+    overrides.program_data = L"E:\\ProgramData\\";
+    overrides.windows_dir = L"C:\\Windows\\";
     const UserPaths merged = resolve_user_paths(overrides);
-    EXPECT_EQ(merged.local_appdata, overrides.local_appdata);
-    EXPECT_EQ(merged.downloads_dir, overrides.downloads_dir);
-    EXPECT_FALSE(merged.roaming_appdata.empty());
-    EXPECT_FALSE(merged.temp_dir.empty());
-    EXPECT_FALSE(merged.program_data.empty());
-    EXPECT_FALSE(merged.windows_dir.empty());
+    EXPECT_EQ(merged.local_appdata, std::wstring(L"C:\\Custom\\Local"));
+    EXPECT_EQ(merged.roaming_appdata, std::wstring(L"C:\\Custom\\Roaming"));
+    EXPECT_EQ(merged.temp_dir, std::wstring(L"D:\\Temp Folder"));
+    EXPECT_EQ(merged.downloads_dir, std::wstring(L"D:\\"));
+    EXPECT_EQ(merged.program_data, std::wstring(L"E:\\ProgramData"));
+    EXPECT_EQ(merged.windows_dir, std::wstring(L"C:\\Windows"));
 
     const UINT before_out_cp = GetConsoleOutputCP();
     const UINT before_in_cp = GetConsoleCP();

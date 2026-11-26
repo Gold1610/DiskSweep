@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string_view>
 #include <vector>
 
 using RecycleEmptyFn = std::function<bool(wchar_t drive_letter)>;
@@ -25,3 +26,4 @@ CleanSummary clean_selected_items(
 
 bool empty_drive_recycle_bin(wchar_t drive_letter);
 bool launch_windows_cleanmgr();
+bool is_drive_root_path(std::wstring_view path) noexcept;

@@ -90,8 +90,11 @@ std::size_t strip_admin_items(std::vector<CleanupItem>& items) noexcept;
 std::vector<std::string> collect_checked_item_ids(const std::vector<CleanupItem>& items);
 SelectionTotals compute_selected_totals(const std::vector<CleanupItem>& items) noexcept;
 
+std::size_t compute_detail_path_limit(int console_rows) noexcept;
+std::string format_detail_file_count(const CleanupItem& item);
 std::vector<std::string> format_detail_paths(const CleanupItem& item, std::size_t max_items, Language lang);
 
+RawKey translate_console_key_event(std::uint16_t virtual_key, wchar_t unicode_char) noexcept;
 RawKey translate_wch_pair(std::wint_t first, std::wint_t second = 0) noexcept;
 AppCommand detect_app_command(const std::vector<std::wstring>& args) noexcept;
 std::string format_help_text(Language lang);

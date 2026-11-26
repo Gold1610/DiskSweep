@@ -142,17 +142,6 @@ std::wstring strip_trailing_slashes(std::wstring path) {
     return path;
 }
 
-bool is_drive_root_path(std::wstring_view path) noexcept {
-    if (path.starts_with(L"\\\\?\\") && path.size() >= 6 && path[5] == L':') {
-        path.remove_prefix(4);
-    }
-    if (path.size() == 2 && to_upper_ascii(path[0]) != L'\0' && path[1] == L':') {
-        return true;
-    }
-    return path.size() == 3 && to_upper_ascii(path[0]) != L'\0' && path[1] == L':' &&
-           (path[2] == L'\\' || path[2] == L'/');
-}
-
 std::wstring join_path(std::wstring_view base, std::wstring_view rel) {
     if (base.empty()) {
         return std::wstring(rel);
@@ -555,6 +544,23 @@ std::wstring get_system_directory() {
 }
 
 }  // namespace
+
+bool is_drive_root_path(std::wstring_view path) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+    const auto is_slash = [](wchar_t ch) noexcept { return ch == L'\\' || ch == L'/'; };
+    if (std::all_of(path.begin(), path.end(), is_slash)) {
+        return true;
+    }
+    if (path.starts_with(L"\\\\?\\") && path.size() >= 6 && path[5] == L':') {
+        path.remove_prefix(4);
+    }
+    if (path.size() >= 2 && to_upper_ascii(path[0]) != L'\0' && path[1] == L':') {
+        return std::all_of(path.begin() + 2, path.end(), is_slash);
+    }
+    return false;
+}
 
 bool empty_drive_recycle_bin(wchar_t drive_letter) {
     const wchar_t upper = to_upper_ascii(drive_letter);

@@ -1,6 +1,14 @@
 #include "drives.hpp"
 #include "win_utils.hpp"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -85,6 +93,7 @@ std::vector<std::wstring> get_logical_drive_roots() {
 
     std::vector<wchar_t> buffer;
     DWORD written = 0;
+    bool ok = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         buffer.assign(static_cast<std::size_t>(capacity) + 1U, L'\0');
         written = GetLogicalDriveStringsW(capacity, buffer.data());
@@ -92,12 +101,13 @@ std::vector<std::wstring> get_logical_drive_roots() {
             return {};
         }
         if (written < capacity) {
+            ok = true;
             break;
         }
         capacity = written + 1U;
     }
 
-    if (written >= buffer.size()) {
+    if (!ok) {
         return {};
     }
 

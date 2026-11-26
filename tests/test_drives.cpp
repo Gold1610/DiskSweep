@@ -46,16 +46,18 @@ TEST(ComputeDriveDeltas, MatchesCaseInsensitivelyAndHandlesMissingOrAddedDrives)
         DriveInfo{L'c', L"c:\\", L"OS", 50000ULL, 1000ULL, false},
         DriveInfo{L'D', L"D:\\", L"Games", 50000ULL, 2000ULL, false},
         DriveInfo{L'E', L"E:\\", L"Unplugged", 50000ULL, 3000ULL, true},
+        DriveInfo{L'\0', L"H:\\", L"RootFallback", 50000ULL, 4000ULL, false},
         DriveInfo{L'\0', L"", L"Invalid", 0ULL, 100ULL, false},
     };
     const std::vector<DriveInfo> after = {
-        DriveInfo{L'C', L"C:\\", L"OS", 50000ULL, 1500ULL, false},
+        DriveInfo{L'\0', L"C:\\", L"OS", 50000ULL, 1500ULL, false},
         DriveInfo{L'd', L"d:\\", L"Games", 50000ULL, 1800ULL, false},
         DriveInfo{L'F', L"F:\\", L"Inserted", 50000ULL, 9000ULL, true},
+        DriveInfo{L'\0', L"h:\\", L"RootFallback", 50000ULL, 5500ULL, false},
     };
 
     const std::vector<DriveDelta> deltas = compute_drive_deltas(before, after);
-    ASSERT_EQ(deltas.size(), 2U);
+    ASSERT_EQ(deltas.size(), 3U);
 
     EXPECT_EQ(deltas[0].letter, L'C');
     EXPECT_EQ(deltas[0].before_free, 1000ULL);
@@ -66,6 +68,11 @@ TEST(ComputeDriveDeltas, MatchesCaseInsensitivelyAndHandlesMissingOrAddedDrives)
     EXPECT_EQ(deltas[1].before_free, 2000ULL);
     EXPECT_EQ(deltas[1].after_free, 1800ULL);
     EXPECT_EQ(deltas[1].reclaimed_bytes, -200LL);
+
+    EXPECT_EQ(deltas[2].letter, L'H');
+    EXPECT_EQ(deltas[2].before_free, 4000ULL);
+    EXPECT_EQ(deltas[2].after_free, 5500ULL);
+    EXPECT_EQ(deltas[2].reclaimed_bytes, 1500LL);
 
     EXPECT_TRUE(compute_drive_deltas({}, after).empty());
     EXPECT_TRUE(compute_drive_deltas(before, {}).empty());
