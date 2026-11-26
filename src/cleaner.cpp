@@ -563,12 +563,20 @@ bool is_drive_root_path(std::wstring_view path) noexcept {
 }
 
 bool empty_drive_recycle_bin(wchar_t drive_letter) {
+    const ScopedThreadErrorMode suppress_dialogs(SEM_FAILCRITICALERRORS);
+    if (drive_letter == L'*') {
+        const HRESULT hr = SHEmptyRecycleBinW(
+            nullptr,
+            nullptr,
+            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+        return SUCCEEDED(hr) || hr == E_UNEXPECTED;
+    }
+
     const wchar_t upper = to_upper_ascii(drive_letter);
     if (upper == L'\0') {
         return false;
     }
 
-    const ScopedThreadErrorMode suppress_dialogs(SEM_FAILCRITICALERRORS);
     std::wstring root(1, upper);
     root += L":\\";
 

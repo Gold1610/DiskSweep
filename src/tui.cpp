@@ -1460,9 +1460,13 @@ std::string format_checklist_row(const CleanupItem& item,
         cat_cell += " " + colorize_if(ansi, kAnsiMagenta, s.tag_admin);
     }
 
-    const std::string drv_cell = pad_or_truncate_utf8(
-        (item.drive_letter != L'\0') ? (std::string(1, static_cast<char>(item.drive_letter)) + ":") : "-",
-        cols.drive_width);
+    std::string drive_text = "-";
+    if (item.drive_letter == L'*') {
+        drive_text = (lang == Language::vi) ? "M\xE1\xBB\x8Di \xE1\xBB\x95" : "All";
+    } else if (item.drive_letter != L'\0') {
+        drive_text = std::string(1, static_cast<char>(item.drive_letter)) + ":";
+    }
+    const std::string drv_cell = pad_or_truncate_utf8(drive_text, cols.drive_width);
     const std::string tag_cell = colored_safety_tag(ansi, s, item.tier);
     const std::string size_cell = pad_or_truncate_utf8(format_bytes(item.size_bytes), cols.size_width, true);
 
@@ -1637,6 +1641,10 @@ std::vector<std::string> format_detail_paths(const CleanupItem& item, std::size_
     const Strings& s = get_strings(lang);
     if (item.target_paths.empty()) {
         if (item.method == CleanMethod::empty_recycle_bin) {
+            if (item.drive_letter == L'*') {
+                return {(lang == Language::vi) ? "$RECYCLE.BIN (T\xE1\xBA\xA5t c\xE1\xBA\xA3 \xE1\xBB\x95 \xC4\x91\xC4\xA9" "a)"
+                                               : "$RECYCLE.BIN (All drives)"};
+            }
             const wchar_t upper = to_upper_ascii(item.drive_letter);
             if (upper != L'\0') {
                 return {std::string(1, static_cast<char>(upper)) + ":\\$RECYCLE.BIN"};
@@ -1818,6 +1826,8 @@ int run_tui(const CliOptions& opts) {
         scan_cfg.selected_drives = selected_letters;
         scan_cfg.user_paths = user_paths;
         scan_cfg.running_as_admin = elevated;
+        scan_cfg.always_include_recycle_bin = true;
+        scan_cfg.include_global_recycle_bin = true;
 
         bool first_scan_draw = true;
         items = scan_cleanup_targets(scan_cfg, [&](const std::string& target) {

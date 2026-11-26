@@ -1082,6 +1082,88 @@ TEST(CleanerHooks, InvokesRecycleBinAndCleanmgrHooksCleanly) {
     }
 }
 
+TEST(ScannerRecycleBin, SupportsGlobalRecycleBinAndAlwaysIncludeOption) {
+    SandboxDir sandbox(L"recycle_bin_options");
+    const uint64_t now = get_current_filetime_100ns();
+    const wchar_t phys_drive = extract_drive_letter(sandbox.path());
+    const wchar_t virt_c = (phys_drive == L'X') ? L'V' : L'X';
+    const wchar_t virt_e = (phys_drive == L'Y') ? L'W' : L'Y';
+    const std::wstring drive_c = join_path(sandbox.path(), L"DriveC");
+    ASSERT_TRUE(create_directories_recursive(drive_c));
+
+    // Case 1: Only C selected (0 B in C), but global Recycle Bin has 117,735,660 B (32 items) from another drive
+    {
+        ScanConfig cfg;
+        cfg.selected_drives = {virt_c};
+        cfg.drive_roots_override = {drive_c};
+        cfg.now_filetime_100ns = now;
+        cfg.always_include_recycle_bin = true;
+        cfg.include_global_recycle_bin = true;
+        cfg.recycle_info_query = [&](wchar_t d) -> RecycleBinInfo {
+            if (d == L'*') {
+                return {117735660ULL, 32ULL};
+            }
+            return {0ULL, 0ULL};
+        };
+
+        const std::vector<CleanupItem> items = scan_cleanup_targets(cfg);
+        const CleanupItem* rb_all = find_item_by_id(items, "recycle_bin_ALL");
+        ASSERT_TRUE(rb_all != nullptr);
+        EXPECT_EQ(rb_all->drive_letter, L'*');
+        EXPECT_EQ(rb_all->method, CleanMethod::empty_recycle_bin);
+        EXPECT_EQ(rb_all->tier, SafetyTier::safe);
+        EXPECT_TRUE(rb_all->checked);
+        EXPECT_EQ(rb_all->size_bytes, 117735660ULL);
+        EXPECT_EQ(rb_all->file_count, 32ULL);
+        EXPECT_TRUE(find_item_by_id(items, std::string("recycle_bin_") + static_cast<char>(virt_c)) == nullptr);
+    }
+
+    // Case 2: Both C and E selected where E covers all 117,735,660 B -> no duplicate recycle_bin_ALL
+    {
+        const std::wstring drive_e = join_path(sandbox.path(), L"DriveE");
+        ASSERT_TRUE(create_directories_recursive(drive_e));
+
+        ScanConfig cfg;
+        cfg.selected_drives = {virt_c, virt_e};
+        cfg.drive_roots_override = {drive_c, drive_e};
+        cfg.now_filetime_100ns = now;
+        cfg.always_include_recycle_bin = true;
+        cfg.include_global_recycle_bin = true;
+        cfg.recycle_info_query = [&](wchar_t d) -> RecycleBinInfo {
+            if (d == L'*' || d == virt_e) {
+                return {117735660ULL, 32ULL};
+            }
+            return {0ULL, 0ULL};
+        };
+
+        const std::vector<CleanupItem> items = scan_cleanup_targets(cfg);
+        EXPECT_TRUE(find_item_by_id(items, "recycle_bin_ALL") == nullptr);
+        const CleanupItem* rb_e = find_item_by_id(items, std::string("recycle_bin_") + static_cast<char>(virt_e));
+        ASSERT_TRUE(rb_e != nullptr);
+        EXPECT_TRUE(rb_e->checked);
+        EXPECT_EQ(rb_e->size_bytes, 117735660ULL);
+        EXPECT_EQ(rb_e->file_count, 32ULL);
+    }
+
+    // Case 3: Entire system Recycle Bin is empty (0 B, 0 items), always_include_recycle_bin shows unchecked 0 B entry
+    {
+        ScanConfig cfg;
+        cfg.selected_drives = {virt_c};
+        cfg.drive_roots_override = {drive_c};
+        cfg.now_filetime_100ns = now;
+        cfg.always_include_recycle_bin = true;
+        cfg.include_global_recycle_bin = true;
+        cfg.recycle_info_query = [](wchar_t) -> RecycleBinInfo { return {0ULL, 0ULL}; };
+
+        const std::vector<CleanupItem> items = scan_cleanup_targets(cfg);
+        const CleanupItem* rb_c = find_item_by_id(items, std::string("recycle_bin_") + static_cast<char>(virt_c));
+        ASSERT_TRUE(rb_c != nullptr);
+        EXPECT_FALSE(rb_c->checked);
+        EXPECT_EQ(rb_c->size_bytes, 0ULL);
+        EXPECT_EQ(rb_c->file_count, 0ULL);
+    }
+}
+
 TEST(CleanerSafety, RejectsDriveRootsAndBareSlashPaths) {
     EXPECT_TRUE(is_drive_root_path(L"\\"));
     EXPECT_TRUE(is_drive_root_path(L"/"));

@@ -321,3 +321,30 @@ TEST(TuiFormatting, TitledBordersUseDashesInsteadOfTrailingSpaces) {
     EXPECT_EQ(ascii_border.find("  --+"), std::string::npos);
 }
 
+TEST(TuiFormatting, RendersAllDrivesRecycleBinLabelWithinWidth) {
+    CleanupItem rb_all;
+    rb_all.id = "recycle_bin_ALL";
+    rb_all.drive_letter = L'*';
+    rb_all.title_en = "Recycle Bin (All Drives)";
+    rb_all.title_vi = "Th\xC3\xB9ng r\xC3\xA1" "c (T\xE1\xBA\xA5t c\xE1\xBA\xA3 \xE1\xBB\x95)";
+    rb_all.tier = SafetyTier::safe;
+    rb_all.method = CleanMethod::empty_recycle_bin;
+    rb_all.checked = true;
+    rb_all.size_bytes = 117735660ULL;
+    rb_all.file_count = 32ULL;
+
+    for (int width : {72, 80, 100}) {
+        const ChecklistColumnWidths cols = compute_checklist_columns(width);
+        const std::string row_en = format_checklist_row(rb_all, Language::en, width, false, false);
+        const std::string row_vi = format_checklist_row(rb_all, Language::vi, width, true, false);
+        EXPECT_EQ(utf8_display_width(row_en), cols.inner_width);
+        EXPECT_EQ(utf8_display_width(row_vi), cols.inner_width);
+        EXPECT_TRUE(row_en.find("All") != std::string::npos);
+        EXPECT_TRUE(row_vi.find("M\xE1\xBB\x8Di \xE1\xBB\x95") != std::string::npos);
+    }
+    const std::vector<std::string> all_paths_en = format_detail_paths(rb_all, 8, Language::en);
+    const std::vector<std::string> all_paths_vi = format_detail_paths(rb_all, 8, Language::vi);
+    EXPECT_TRUE(all_paths_en[0].find("All") != std::string::npos);
+    EXPECT_TRUE(all_paths_vi[0].find("$RECYCLE.BIN") != std::string::npos);
+}
+

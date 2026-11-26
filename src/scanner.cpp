@@ -581,26 +581,54 @@ void append_if_non_empty(std::vector<CleanupItem>& out, CleanupItem&& item) {
     }
 }
 
-void scan_recycle_bin_target(const DriveTarget& drive, const ScanContext& ctx, std::vector<CleanupItem>& items) {
-    emit_progress(ctx.on_progress, drive.letter, "Recycle Bin");
-    const uint64_t rb_bytes = ctx.config.recycle_query
-                                  ? ctx.config.recycle_query(drive.letter)
-                                  : query_recycle_bin_bytes(drive.letter);
-    if (rb_bytes == 0) {
-        return;
+RecycleBinInfo query_drive_recycle_info(wchar_t letter, const ScanContext& ctx) {
+    if (ctx.config.recycle_info_query) {
+        return ctx.config.recycle_info_query(letter);
     }
+    if (ctx.config.recycle_query) {
+        if (letter == L'*') {
+            return {};
+        }
+        return {ctx.config.recycle_query(letter), 0ULL};
+    }
+    return query_recycle_bin_info(letter);
+}
+
+CleanupItem make_recycle_bin_item(wchar_t drive_letter, const RecycleBinInfo& info, bool all_drives) {
     CleanupItem rb;
-    rb.id = "recycle_bin_" + std::string(1, static_cast<char>(drive.letter));
-    rb.drive_letter = drive.letter;
-    rb.title_en = "Recycle Bin";
-    rb.title_vi = "Thùng rác (Recycle Bin)";
-    rb.desc_en = "Empty deleted files in the Recycle Bin on this drive.";
-    rb.desc_vi = "Dọn sạch các tệp đã xóa trong Thùng rác trên ổ đĩa này.";
+    if (all_drives) {
+        rb.id = "recycle_bin_ALL";
+        rb.drive_letter = L'*';
+        rb.title_en = "Recycle Bin (All Drives)";
+        rb.title_vi = "Th\xC3\xB9ng r\xC3\xA1" "c (T\xE1\xBA\xA5t c\xE1\xBA\xA3 \xE1\xBB\x95)";
+        rb.desc_en = "Empty deleted files in the Recycle Bin across all drives on this PC.";
+        rb.desc_vi = "D\xE1\xBB\x8Dn s\xE1\xBA\xA1" "ch to\xC3\xA0n b\xE1\xBB\x99 t\xE1\xBB\x87p \xC4\x91\xC3\xA3 x\xC3\xB3" "a trong Th\xC3\xB9ng r\xC3\xA1" "c tr\xC3\xAAn m\xE1\xBB\x8Di \xE1\xBB\x95 \xC4\x91\xC4\xA9" "a c\xE1\xBB\xA7" "a m\xC3\xA1y.";
+    } else {
+        rb.id = "recycle_bin_" + std::string(1, static_cast<char>(drive_letter));
+        rb.drive_letter = drive_letter;
+        rb.title_en = "Recycle Bin";
+        rb.title_vi = "Th\xC3\xB9ng r\xC3\xA1" "c (Recycle Bin)";
+        rb.desc_en = "Empty deleted files in the Recycle Bin on this drive.";
+        rb.desc_vi = "D\xE1\xBB\x8Dn s\xE1\xBA\xA1" "ch c\xC3\xA1" "c t\xE1\xBB\x87p \xC4\x91\xC3\xA3 x\xC3\xB3" "a trong Th\xC3\xB9ng r\xC3\xA1" "c tr\xC3\xAAn \xE1\xBB\x95 \xC4\x91\xC4\xA9" "a n\xC3\xA0y.";
+    }
     rb.tier = SafetyTier::safe;
     rb.method = CleanMethod::empty_recycle_bin;
-    rb.checked = true;
-    rb.size_bytes = rb_bytes;
-    items.push_back(std::move(rb));
+    rb.checked = (info.bytes > 0 || info.item_count > 0);
+    rb.size_bytes = info.bytes;
+    rb.file_count = info.item_count;
+    return rb;
+}
+
+RecycleBinInfo scan_recycle_bin_target(const DriveTarget& drive,
+                                         const ScanContext& ctx,
+                                         std::vector<CleanupItem>& items) {
+    emit_progress(ctx.on_progress, drive.letter, "Recycle Bin");
+    const RecycleBinInfo rb_info = query_drive_recycle_info(drive.letter, ctx);
+    if (rb_info.bytes == 0 && rb_info.item_count == 0) {
+        return rb_info;
+    }
+    items.push_back(make_recycle_bin_item(drive.letter, rb_info, false));
+    return rb_info;
 }
 
 std::unordered_set<std::wstring> scan_user_temp_target(const DriveTarget& drive,
@@ -942,23 +970,38 @@ void scan_windows_old_target(const DriveTarget& drive,
 
 }  // namespace
 
-uint64_t query_recycle_bin_bytes(wchar_t drive_letter) {
-    const wchar_t upper = to_upper_ascii(drive_letter);
-    if (upper == L'\0') {
-        return 0ULL;
-    }
-
+RecycleBinInfo query_recycle_bin_info(wchar_t drive_letter) {
     const ScopedThreadErrorMode suppress_dialogs(SEM_FAILCRITICALERRORS);
-    std::wstring root(1, upper);
-    root += L":\\";
-
     SHQUERYRBINFO info{};
     info.cbSize = sizeof(SHQUERYRBINFO);
-    const HRESULT hr = SHQueryRecycleBinW(root.c_str(), &info);
-    if (FAILED(hr) || info.i64Size <= 0) {
+
+    HRESULT hr = E_FAIL;
+    if (drive_letter == L'*') {
+        hr = SHQueryRecycleBinW(nullptr, &info);
+    } else {
+        const wchar_t upper = to_upper_ascii(drive_letter);
+        if (upper == L'\0') {
+            return {};
+        }
+        std::wstring root(1, upper);
+        root += L":\\";
+        hr = SHQueryRecycleBinW(root.c_str(), &info);
+    }
+
+    if (FAILED(hr)) {
+        return {};
+    }
+    RecycleBinInfo result;
+    result.bytes = (info.i64Size > 0) ? static_cast<uint64_t>(info.i64Size) : 0ULL;
+    result.item_count = (info.i64NumItems > 0) ? static_cast<uint64_t>(info.i64NumItems) : 0ULL;
+    return result;
+}
+
+uint64_t query_recycle_bin_bytes(wchar_t drive_letter) {
+    if (drive_letter == L'*') {
         return 0ULL;
     }
-    return static_cast<uint64_t>(info.i64Size);
+    return query_recycle_bin_info(drive_letter).bytes;
 }
 
 bool is_old_installer_candidate(const std::wstring& filename,
@@ -1007,8 +1050,13 @@ std::vector<CleanupItem> scan_cleanup_targets(
     };
 
     std::vector<CleanupItem> items;
+    uint64_t selected_rb_bytes = 0ULL;
+    uint64_t selected_rb_items = 0ULL;
+
     for (const DriveTarget& drive : drives) {
-        scan_recycle_bin_target(drive, ctx, items);
+        const RecycleBinInfo rb_info = scan_recycle_bin_target(drive, ctx, items);
+        selected_rb_bytes += rb_info.bytes;
+        selected_rb_items += rb_info.item_count;
         const std::unordered_set<std::wstring> user_temp_keys = scan_user_temp_target(drive, ctx, items);
         scan_browser_cache_target(drive, ctx, items);
         scan_win_user_cache_target(drive, ctx, items);
@@ -1019,5 +1067,22 @@ std::vector<CleanupItem> scan_cleanup_targets(
         scan_dev_pkg_cache_target(drive, ctx, items);
         scan_windows_old_target(drive, ctx, items);
     }
+
+    bool added_global_rb = false;
+    if (config.include_global_recycle_bin) {
+        const RecycleBinInfo global_rb = query_drive_recycle_info(L'*', ctx);
+        const uint64_t extra_bytes = (global_rb.bytes > selected_rb_bytes) ? (global_rb.bytes - selected_rb_bytes) : 0ULL;
+        const uint64_t extra_items =
+            (global_rb.item_count > selected_rb_items) ? (global_rb.item_count - selected_rb_items) : 0ULL;
+        if (extra_bytes > 0 || extra_items > 0) {
+            items.insert(items.begin(), make_recycle_bin_item(L'*', {extra_bytes, extra_items}, true));
+            added_global_rb = true;
+        }
+    }
+
+    if (config.always_include_recycle_bin && !added_global_rb && selected_rb_bytes == 0 && selected_rb_items == 0) {
+        items.insert(items.begin(), make_recycle_bin_item(drives[0].letter, {0ULL, 0ULL}, false));
+    }
+
     return items;
 }
