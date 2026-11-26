@@ -49,11 +49,30 @@ struct SelectionTotals {
     std::size_t cleanmgr_count = 0;
 };
 
+struct ChecklistColumnWidths {
+    std::size_t inner_width = 0;
+    std::size_t prefix_width = 6;
+    std::size_t category_width = 0;
+    std::size_t drive_width = 5;
+    std::size_t safety_width = 11;
+    std::size_t size_width = 10;
+};
+
 int clamp_console_width(int raw_columns) noexcept;
 int clamp_console_rows(int raw_rows) noexcept;
 
 std::size_t utf8_display_width(std::string_view text) noexcept;
+std::string truncate_utf8_no_pad(std::string_view text, std::size_t max_width);
 std::string pad_or_truncate_utf8(std::string_view text, std::size_t width, bool right_align = false);
+std::string format_titled_border_line(std::string_view title, int console_width, bool unicode);
+
+ChecklistColumnWidths compute_checklist_columns(int console_width) noexcept;
+std::string format_checklist_header(Language lang, int console_width);
+std::string format_checklist_row(const CleanupItem& item,
+                                 Language lang,
+                                 int console_width,
+                                 bool active,
+                                 bool ansi);
 
 UsageLevel classify_usage_ratio(double used_ratio) noexcept;
 std::string build_usage_bar(double used_ratio, int bar_width, bool unicode);

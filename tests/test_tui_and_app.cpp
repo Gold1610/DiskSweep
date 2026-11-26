@@ -231,3 +231,49 @@ TEST(TuiInputAndCli, TranslatesExtendedKeysAndDetectsHelpVersionCommands) {
     const std::string version = format_version_text();
     EXPECT_TRUE(version.find("DiskSweep") != std::string::npos);
 }
+
+TEST(TuiFormatting, ChecklistHeaderAndRowsNeverExceedInnerWidthAndKeepDriveHeaderIntact) {
+    const CleanupItem regular = make_item("user_temp_C", SafetyTier::safe, true, 1572864ULL, false);
+    const CleanupItem admin_item = make_item("win_sys_temp_C", SafetyTier::safe, true, 2684354560ULL, true);
+    CleanupItem vi_long = make_item("win_user_cache_C", SafetyTier::info_only, false, 1024ULL, true);
+    vi_long.title_vi = "B\xE1\xBB\x99 nh\xE1\xBB\x9B \xC4\x91\xE1\xBB\x87m Windows & Shader GPU r\xE1\xBA\xA5t d\xC3\xA0i";
+
+    const int widths[] = {72, 80, 100};
+    const Language langs[] = {Language::en, Language::vi};
+
+    for (int width : widths) {
+        const ChecklistColumnWidths cols = compute_checklist_columns(width);
+        EXPECT_EQ(cols.inner_width, static_cast<std::size_t>(width - 4));
+        EXPECT_GT(cols.drive_width, 4U);
+
+        for (Language lang : langs) {
+            const std::string header = format_checklist_header(lang, width);
+            EXPECT_EQ(utf8_display_width(header), cols.inner_width);
+            EXPECT_EQ(header.find("..."), std::string::npos);
+
+            const std::string row_plain = format_checklist_row(regular, lang, width, false, false);
+            const std::string row_admin = format_checklist_row(admin_item, lang, width, true, true);
+            const std::string row_long = format_checklist_row(vi_long, lang, width, true, true);
+
+            EXPECT_EQ(utf8_display_width(row_plain), cols.inner_width);
+            EXPECT_EQ(utf8_display_width(row_admin), cols.inner_width);
+            EXPECT_EQ(utf8_display_width(row_long), cols.inner_width);
+        }
+    }
+}
+
+TEST(TuiFormatting, TitledBordersUseDashesInsteadOfTrailingSpaces) {
+    EXPECT_EQ(truncate_utf8_no_pad("Short", 20), std::string("Short"));
+    EXPECT_EQ(truncate_utf8_no_pad("Long Title Text", 10), std::string("Long Ti..."));
+
+    const std::string uni_border = format_titled_border_line("Cleanup Categories", 72, true);
+    EXPECT_EQ(utf8_display_width(uni_border), 72U);
+    EXPECT_TRUE(uni_border.find("Cleanup Categories \xE2\x94\x80") != std::string::npos);
+    EXPECT_EQ(uni_border.find("  \xE2\x94\x80\xE2\x94\x80\xE2\x95\xAE"), std::string::npos);
+
+    const std::string ascii_border = format_titled_border_line("Drive Overview", 80, false);
+    EXPECT_EQ(utf8_display_width(ascii_border), 80U);
+    EXPECT_TRUE(ascii_border.find("+-- Drive Overview ---") != std::string::npos);
+    EXPECT_EQ(ascii_border.find("  --+"), std::string::npos);
+}
+

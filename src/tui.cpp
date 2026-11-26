@@ -279,6 +279,33 @@ std::string repeat_str(const std::string& unit, std::size_t count) {
     return out;
 }
 
+struct TitledBorderParts {
+    std::string left_dashes;
+    std::string label;
+    std::string right_dashes;
+};
+
+TitledBorderParts build_titled_border_parts(std::string_view h_unit, std::string_view title, int console_width) {
+    const std::size_t clamped_width = static_cast<std::size_t>(clamp_console_width(console_width));
+    const std::size_t total_dash = clamped_width - 2U;
+    TitledBorderParts parts;
+    const std::string dash_unit(h_unit);
+    if (title.empty()) {
+        parts.left_dashes = repeat_str(dash_unit, total_dash);
+        return parts;
+    }
+
+    const std::size_t max_title_w = (total_dash > 6U) ? (total_dash - 6U) : total_dash;
+    parts.label = " " + truncate_utf8_no_pad(title, max_title_w) + " ";
+    const std::size_t label_vis = utf8_display_width(parts.label);
+    const std::size_t left_count = 2U;
+    const std::size_t right_count =
+        (total_dash > left_count + label_vis) ? (total_dash - left_count - label_vis) : 0U;
+    parts.left_dashes = repeat_str(dash_unit, left_count);
+    parts.right_dashes = repeat_str(dash_unit, right_count);
+    return parts;
+}
+
 class FrameBuilder {
 public:
     explicit FrameBuilder(const ConsoleTheme& theme) : theme_(theme) {}
@@ -403,20 +430,13 @@ private:
     }
 
     void add_border_line(const std::string& left, const std::string& right, std::string_view title) {
-        const std::size_t total_dash = static_cast<std::size_t>(theme_.width) - 2U;
+        const std::string clean_title = title.empty() ? std::string{} : theme_.sanitize(title);
+        const TitledBorderParts parts = build_titled_border_parts(theme_.h(), clean_title, theme_.width);
         std::string line = theme_.color(kAnsiCyan, left);
-        if (title.empty()) {
-            line.append(theme_.color(kAnsiCyan, repeat_str(theme_.h(), total_dash)));
-        } else {
-            const std::string label = " " + pad_or_truncate_utf8(theme_.sanitize(title),
-                                                                 total_dash > 6U ? total_dash - 6U : total_dash) + " ";
-            const std::size_t label_vis = utf8_display_width(label);
-            const std::size_t left_dashes = 2U;
-            const std::size_t right_dashes =
-                (total_dash > left_dashes + label_vis) ? (total_dash - left_dashes - label_vis) : 0U;
-            line.append(theme_.color(kAnsiCyan, repeat_str(theme_.h(), left_dashes)));
-            line.append(theme_.color(kAnsiBrightCyan, label));
-            line.append(theme_.color(kAnsiCyan, repeat_str(theme_.h(), right_dashes)));
+        line.append(theme_.color(kAnsiCyan, parts.left_dashes));
+        if (!parts.label.empty()) {
+            line.append(theme_.color(kAnsiBrightCyan, parts.label));
+            line.append(theme_.color(kAnsiCyan, parts.right_dashes));
         }
         line.append(theme_.color(kAnsiCyan, right));
         buf_.append(line);
@@ -535,16 +555,30 @@ std::string localized_item_desc(const CleanupItem& item, Language lang) {
     return (lang == Language::vi && !item.desc_vi.empty()) ? item.desc_vi : item.desc_en;
 }
 
-std::string colored_safety_tag(const ConsoleTheme& theme, const Strings& s, SafetyTier tier) {
+std::string colorize_if(bool ansi, const char* ansi_code, std::string_view text) {
+    if (!ansi) {
+        return std::string(text);
+    }
+    std::string out(ansi_code);
+    out.append(text);
+    out.append(kAnsiReset);
+    return out;
+}
+
+std::string colored_safety_tag(bool ansi, const Strings& s, SafetyTier tier) {
     switch (tier) {
         case SafetyTier::safe:
-            return theme.color(kAnsiGreen, pad_or_truncate_utf8(s.tag_safe, 11));
+            return colorize_if(ansi, kAnsiGreen, pad_or_truncate_utf8(s.tag_safe, 11));
         case SafetyTier::review:
-            return theme.color(kAnsiYellow, pad_or_truncate_utf8(s.tag_review, 11));
+            return colorize_if(ansi, kAnsiYellow, pad_or_truncate_utf8(s.tag_review, 11));
         case SafetyTier::info_only:
-            return theme.color(kAnsiCyan, pad_or_truncate_utf8(s.tag_info, 11));
+            return colorize_if(ansi, kAnsiCyan, pad_or_truncate_utf8(s.tag_info, 11));
     }
     return pad_or_truncate_utf8(s.tag_safe, 11);
+}
+
+std::string colored_safety_tag(const ConsoleTheme& theme, const Strings& s, SafetyTier tier) {
+    return colored_safety_tag(theme.ansi, s, tier);
 }
 
 std::string format_drive_label(const DriveInfo& drive, const Strings& s) {
@@ -561,11 +595,12 @@ void add_drive_overview_section(FrameBuilder& fb,
                                 const std::vector<DriveInfo>& drives) {
     fb.add_sep(s.drives_overview_title);
     const std::size_t inner = fb.inner_width();
-    const std::size_t fixed_cols = 4U + 9U + 9U + 9U + 15U + 5U;
+    const std::size_t drv_w = 5U;
+    const std::size_t fixed_cols = drv_w + 9U + 9U + 9U + 15U + 5U;
     const std::size_t label_w = (inner > fixed_cols + 8U) ? (inner - fixed_cols) : 8U;
 
     const std::string hdr =
-        pad_or_truncate_utf8(s.col_drive, 4) + " " +
+        pad_or_truncate_utf8(s.col_drive, drv_w) + " " +
         pad_or_truncate_utf8(s.col_label, label_w) + " " +
         pad_or_truncate_utf8(s.col_total, 9, true) + " " +
         pad_or_truncate_utf8(s.col_used, 9, true) + " " +
@@ -584,7 +619,7 @@ void add_drive_overview_section(FrameBuilder& fb,
         const std::string drive_str = std::string(1, static_cast<char>(d.letter)) + ":";
 
         const std::string row =
-            pad_or_truncate_utf8(drive_str, 4) + " " +
+            pad_or_truncate_utf8(drive_str, drv_w) + " " +
             pad_or_truncate_utf8(format_drive_label(d, s), label_w) + " " +
             pad_or_truncate_utf8(format_bytes(d.total_bytes), 9, true) + " " +
             pad_or_truncate_utf8(format_bytes(used), 9, true) + " " +
@@ -632,6 +667,7 @@ Language prompt_language_screen(const ConsoleSession& session, Language default_
             case RawKey::key_k:
             case RawKey::down:
             case RawKey::key_j:
+            case RawKey::key_l:
                 cursor = 1 - cursor;
                 break;
             case RawKey::digit_1:
@@ -946,48 +982,14 @@ ChecklistOutcome run_checklist_loop(const ConsoleSession& session,
         add_app_header(fb, theme, s, elevated);
         fb.add_sep(s.checklist_title);
 
-        const std::size_t inner = fb.inner_width();
-        const std::size_t size_w = 10U;
-        const std::size_t safety_w = 11U;
-        const std::size_t drv_w = 3U;
-        const std::size_t prefix_w = 6U;
-        const std::size_t fixed = prefix_w + drv_w + 1U + safety_w + 1U + size_w;
-        const std::size_t cat_w = (inner > fixed + 12U) ? (inner - fixed) : 12U;
-
-        const std::string col_header =
-            "      " +
-            pad_or_truncate_utf8(s.col_category, cat_w) + " " +
-            pad_or_truncate_utf8(s.col_drive, drv_w) + " " +
-            pad_or_truncate_utf8(s.col_safety, safety_w) + " " +
-            pad_or_truncate_utf8(s.col_size, size_w, true);
-        fb.add_row(theme.color(kAnsiBold, col_header));
+        fb.add_row(theme.color(kAnsiBold, format_checklist_header(lang, theme.width)));
 
         if (scroll_offset > 0) {
             fb.add_row(theme.color(kAnsiDim, "  ... (" + std::to_string(scroll_offset) + " above)"));
         }
 
         for (std::size_t i = scroll_offset; i < end_row; ++i) {
-            const CleanupItem& item = items[i];
-            const bool active = (i == cursor);
-            const std::string ptr = active ? theme.color(kAnsiBrightCyan, "> ") : "  ";
-            const std::string chk =
-                item.checked ? theme.color(kAnsiBrightGreen, "[x]") : theme.color(kAnsiDim, "[ ]");
-
-            const std::size_t admin_w = item.requires_admin ? (utf8_display_width(s.tag_admin) + 1U) : 0U;
-            const std::size_t title_w = (cat_w > admin_w + 4U) ? (cat_w - admin_w) : cat_w;
-            const std::string raw_title = pad_or_truncate_utf8(localized_item_title(item, lang), title_w);
-            std::string cat_cell = active ? theme.color(kAnsiBrightWhite, raw_title) : raw_title;
-            if (item.requires_admin && cat_w > admin_w + 4U) {
-                cat_cell += " " + theme.color(kAnsiMagenta, s.tag_admin);
-            }
-
-            const std::string drv_cell = pad_or_truncate_utf8(
-                (item.drive_letter != L'\0') ? (std::string(1, static_cast<char>(item.drive_letter)) + ":") : "-",
-                drv_w);
-            const std::string tag_cell = colored_safety_tag(theme, s, item.tier);
-            const std::string size_cell = pad_or_truncate_utf8(format_bytes(item.size_bytes), size_w, true);
-
-            fb.add_row(ptr + chk + " " + cat_cell + " " + drv_cell + " " + tag_cell + " " + size_cell);
+            fb.add_row(format_checklist_row(items[i], lang, theme.width, i == cursor, theme.ansi));
         }
 
         if (end_row < items.size()) {
@@ -1268,24 +1270,18 @@ std::size_t utf8_display_width(std::string_view text) noexcept {
     return width;
 }
 
-std::string pad_or_truncate_utf8(std::string_view text, std::size_t width, bool right_align) {
-    if (width == 0) {
+std::string truncate_utf8_no_pad(std::string_view text, std::size_t max_width) {
+    if (max_width == 0) {
         return {};
     }
-    const std::size_t vis = utf8_display_width(text);
-    if (vis <= width) {
-        const std::size_t pad = width - vis;
-        if (right_align) {
-            return std::string(pad, ' ') + std::string(text);
-        }
-        return std::string(text) + std::string(pad, ' ');
+    if (utf8_display_width(text) <= max_width) {
+        return std::string(text);
+    }
+    if (max_width <= 3U) {
+        return std::string(max_width, '.');
     }
 
-    if (width <= 3U) {
-        return std::string(width, '.');
-    }
-
-    const std::size_t target = width - 3U;
+    const std::size_t target = max_width - 3U;
     std::string out;
     std::size_t acc = 0;
     std::size_t pos = 0;
@@ -1302,11 +1298,90 @@ std::string pad_or_truncate_utf8(std::string_view text, std::size_t width, bool 
         acc += cw;
     }
     out.append("...");
-    const std::size_t final_vis = acc + 3U;
+    return out;
+}
+
+std::string pad_or_truncate_utf8(std::string_view text, std::size_t width, bool right_align) {
+    if (width == 0) {
+        return {};
+    }
+    const std::size_t vis = utf8_display_width(text);
+    if (vis <= width) {
+        const std::size_t pad = width - vis;
+        if (right_align) {
+            return std::string(pad, ' ') + std::string(text);
+        }
+        return std::string(text) + std::string(pad, ' ');
+    }
+
+    std::string out = truncate_utf8_no_pad(text, width);
+    const std::size_t final_vis = utf8_display_width(out);
     if (final_vis < width) {
         out.append(width - final_vis, ' ');
     }
     return out;
+}
+
+std::string format_titled_border_line(std::string_view title, int console_width, bool unicode) {
+    const std::string left = unicode ? "\xE2\x95\xAD" : "+";
+    const std::string right = unicode ? "\xE2\x95\xAE" : "+";
+    const std::string h_unit = unicode ? "\xE2\x94\x80" : "-";
+    const TitledBorderParts parts = build_titled_border_parts(h_unit, title, console_width);
+    return left + parts.left_dashes + parts.label + parts.right_dashes + right;
+}
+
+ChecklistColumnWidths compute_checklist_columns(int console_width) noexcept {
+    const std::size_t inner = static_cast<std::size_t>(clamp_console_width(console_width)) - 4U;
+    ChecklistColumnWidths cols;
+    cols.inner_width = inner;
+    cols.prefix_width = 6U;
+    cols.drive_width = 5U;
+    cols.safety_width = 11U;
+    cols.size_width = 10U;
+    constexpr std::size_t kInterColSpaces = 3U;
+    const std::size_t fixed =
+        cols.prefix_width + kInterColSpaces + cols.drive_width + cols.safety_width + cols.size_width;
+    cols.category_width = (inner > fixed + 12U) ? (inner - fixed) : 12U;
+    return cols;
+}
+
+std::string format_checklist_header(Language lang, int console_width) {
+    const Strings& s = get_strings(lang);
+    const ChecklistColumnWidths cols = compute_checklist_columns(console_width);
+    return std::string(cols.prefix_width, ' ') +
+           pad_or_truncate_utf8(s.col_category, cols.category_width) + " " +
+           pad_or_truncate_utf8(s.col_drive, cols.drive_width) + " " +
+           pad_or_truncate_utf8(s.col_safety, cols.safety_width) + " " +
+           pad_or_truncate_utf8(s.col_size, cols.size_width, true);
+}
+
+std::string format_checklist_row(const CleanupItem& item,
+                                 Language lang,
+                                 int console_width,
+                                 bool active,
+                                 bool ansi) {
+    const Strings& s = get_strings(lang);
+    const ChecklistColumnWidths cols = compute_checklist_columns(console_width);
+    const std::string ptr = active ? colorize_if(ansi, kAnsiBrightCyan, "> ") : "  ";
+    const std::string chk =
+        item.checked ? colorize_if(ansi, kAnsiBrightGreen, "[x]") : colorize_if(ansi, kAnsiDim, "[ ]");
+
+    const std::size_t admin_w = item.requires_admin ? (utf8_display_width(s.tag_admin) + 1U) : 0U;
+    const bool show_admin = item.requires_admin && (cols.category_width > admin_w + 4U);
+    const std::size_t title_w = show_admin ? (cols.category_width - admin_w) : cols.category_width;
+    const std::string raw_title = pad_or_truncate_utf8(localized_item_title(item, lang), title_w);
+    std::string cat_cell = active ? colorize_if(ansi, kAnsiBrightWhite, raw_title) : raw_title;
+    if (show_admin) {
+        cat_cell += " " + colorize_if(ansi, kAnsiMagenta, s.tag_admin);
+    }
+
+    const std::string drv_cell = pad_or_truncate_utf8(
+        (item.drive_letter != L'\0') ? (std::string(1, static_cast<char>(item.drive_letter)) + ":") : "-",
+        cols.drive_width);
+    const std::string tag_cell = colored_safety_tag(ansi, s, item.tier);
+    const std::string size_cell = pad_or_truncate_utf8(format_bytes(item.size_bytes), cols.size_width, true);
+
+    return ptr + chk + " " + cat_cell + " " + drv_cell + " " + tag_cell + " " + size_cell;
 }
 
 UsageLevel classify_usage_ratio(double used_ratio) noexcept {
@@ -1622,6 +1697,9 @@ int run_tui(const CliOptions& opts) {
             const RawKey key = read_raw_key();
             if (key == RawKey::enter || key == RawKey::key_q || key == RawKey::escape) {
                 return 0;
+            }
+            if (key == RawKey::key_l) {
+                lang = (lang == Language::en) ? Language::vi : Language::en;
             }
         }
     }
