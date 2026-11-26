@@ -1,4 +1,5 @@
 #include "test_framework.hpp"
+#include "cleaner.hpp"
 #include "scanner.hpp"
 #include "types.hpp"
 #include "win_utils.hpp"
@@ -734,4 +735,349 @@ TEST(ScannerDrivesAndDefaults, DriveRootsOverrideDoesNotLeakSiblingPhysicalPaths
     EXPECT_TRUE(find_item_by_id(items, "app_cache_" + phys_suffix) == nullptr);
     EXPECT_TRUE(find_item_by_id(items, "win_sys_temp_" + phys_suffix) == nullptr);
     EXPECT_TRUE(items.empty());
+}
+
+TEST(CleanerSafety, NeverDeletesUncheckedItems) {
+    SandboxDir sandbox(L"cleaner_unchecked");
+    const uint64_t now = get_current_filetime_100ns();
+    const uint64_t stale_mtime = now - (5ULL * kTicksPerHour);
+
+    const std::wstring temp_dir = join_path(sandbox.path(), L"Temp");
+    const std::wstring target_file = join_path(temp_dir, L"keep_me.tmp");
+    ASSERT_TRUE(create_sized_file(target_file, 4096ULL, stale_mtime, false));
+
+    CleanupItem unchecked_files;
+    unchecked_files.id = "user_temp_C";
+    unchecked_files.drive_letter = L'C';
+    unchecked_files.method = CleanMethod::delete_contents;
+    unchecked_files.checked = false;
+    unchecked_files.size_bytes = 4096ULL;
+    unchecked_files.file_count = 1ULL;
+    unchecked_files.target_paths = {temp_dir};
+    unchecked_files.min_age_hours = 2ULL;
+
+    CleanupItem unchecked_rb;
+    unchecked_rb.id = "recycle_bin_C";
+    unchecked_rb.drive_letter = L'C';
+    unchecked_rb.method = CleanMethod::empty_recycle_bin;
+    unchecked_rb.checked = false;
+    unchecked_rb.size_bytes = 8192ULL;
+
+    CleanupItem unchecked_cm;
+    unchecked_cm.id = "windows_old_C";
+    unchecked_cm.drive_letter = L'C';
+    unchecked_cm.method = CleanMethod::open_cleanmgr;
+    unchecked_cm.checked = false;
+    unchecked_cm.size_bytes = 16384ULL;
+
+    bool recycle_called = false;
+    bool cleanmgr_called = false;
+    size_t step_calls = 0;
+
+    CleanHooks hooks;
+    hooks.now_filetime_100ns = now;
+    hooks.empty_recycle = [&](wchar_t) -> bool {
+        recycle_called = true;
+        return true;
+    };
+    hooks.launch_cleanmgr = [&]() -> bool {
+        cleanmgr_called = true;
+        return true;
+    };
+
+    const CleanSummary summary = clean_selected_items(
+        {unchecked_files, unchecked_rb, unchecked_cm},
+        hooks,
+        [&](size_t, size_t, const CleanupItem&) { ++step_calls; });
+
+    EXPECT_EQ(summary.bytes_freed, 0ULL);
+    EXPECT_EQ(summary.files_deleted, 0ULL);
+    EXPECT_EQ(summary.files_skipped, 0ULL);
+    EXPECT_TRUE(summary.warnings.empty());
+    EXPECT_FALSE(recycle_called);
+    EXPECT_FALSE(cleanmgr_called);
+    EXPECT_EQ(step_calls, 0U);
+    EXPECT_TRUE(GetFileAttributesW(target_file.c_str()) != INVALID_FILE_ATTRIBUTES);
+}
+
+TEST(CleanerSafety, ClearsReadOnlyStaleFilesPreservesRecentAndJunctionTargetsAndHandlesDirectFiles) {
+    SandboxDir sandbox(L"cleaner_ro_junction");
+    const uint64_t now = get_current_filetime_100ns();
+    const uint64_t stale_mtime = now - (5ULL * kTicksPerHour);
+    const uint64_t fresh_mtime = now - (15ULL * kTicksPerMinute);
+
+    const std::wstring drive_c = join_path(sandbox.path(), L"DriveC");
+    const std::wstring temp_dir = join_path(drive_c, L"Temp");
+    const std::wstring protected_dir = join_path(sandbox.path(), L"ProtectedTarget");
+    const std::wstring secret_file = join_path(protected_dir, L"secret.bin");
+
+    const std::wstring stale_ro = join_path(temp_dir, L"stale_ro.tmp");
+    const std::wstring fresh_ro = join_path(temp_dir, L"fresh_ro.tmp");
+    const std::wstring empty_sub_dir = join_path(temp_dir, L"sub_empty");
+    const std::wstring empty_sub_file = join_path(empty_sub_dir, L"nested_stale.tmp");
+    const std::wstring mixed_sub_dir = join_path(temp_dir, L"sub_mixed");
+    const std::wstring mixed_old_file = join_path(mixed_sub_dir, L"old.tmp");
+    const std::wstring mixed_fresh_file = join_path(mixed_sub_dir, L"fresh.tmp");
+    const std::wstring junction_in_temp = join_path(temp_dir, L"linked_folder");
+    const std::wstring cache_junction = join_path(drive_c, L"Chrome\\Default\\Cache");
+
+    ASSERT_TRUE(create_sized_file(secret_file, 10240ULL, stale_mtime, false));
+    ASSERT_TRUE(create_sized_file(stale_ro, 1024ULL, stale_mtime, false));
+    ASSERT_TRUE(SetFileAttributesW(stale_ro.c_str(), FILE_ATTRIBUTE_READONLY) != 0);
+    ASSERT_TRUE(create_sized_file(fresh_ro, 2048ULL, fresh_mtime, false));
+    ASSERT_TRUE(SetFileAttributesW(fresh_ro.c_str(), FILE_ATTRIBUTE_READONLY) != 0);
+    ASSERT_TRUE(create_sized_file(empty_sub_file, 512ULL, stale_mtime, false));
+    ASSERT_TRUE(create_sized_file(mixed_old_file, 256ULL, stale_mtime, false));
+    ASSERT_TRUE(create_sized_file(mixed_fresh_file, 768ULL, fresh_mtime, false));
+    ASSERT_TRUE(create_directory_junction(junction_in_temp, protected_dir));
+    ASSERT_TRUE(create_directory_junction(cache_junction, protected_dir));
+
+    // Direct file targets (matching win_user_cache Explorer files & win_sys_temp old *.log files)
+    const std::wstring explorer_dir = join_path(drive_c, L"Explorer");
+    const std::wstring thumb_db = join_path(explorer_dir, L"thumbcache_32.db");
+    const std::wstring unrelated_db = join_path(explorer_dir, L"unrelated.db");
+    const std::wstring old_log = join_path(drive_c, L"Windows\\Logs\\CBS\\old.log");
+    const std::wstring fresh_log = join_path(drive_c, L"Windows\\Logs\\CBS\\fresh.log");
+
+    ASSERT_TRUE(create_sized_file(thumb_db, 128ULL, stale_mtime, false));
+    ASSERT_TRUE(SetFileAttributesW(thumb_db.c_str(), FILE_ATTRIBUTE_READONLY) != 0);
+    ASSERT_TRUE(create_sized_file(unrelated_db, 999ULL, stale_mtime, false));
+    ASSERT_TRUE(create_sized_file(old_log, 2000ULL, now - (10ULL * kTicksPerDay), false));
+    ASSERT_TRUE(create_sized_file(fresh_log, 500ULL, fresh_mtime, false));
+
+    CleanupItem temp_item;
+    temp_item.id = "user_temp_C";
+    temp_item.drive_letter = L'C';
+    temp_item.method = CleanMethod::delete_contents;
+    temp_item.checked = true;
+    temp_item.min_age_hours = 2ULL;
+    temp_item.target_paths = {temp_dir};
+
+    CleanupItem cache_junction_item;
+    cache_junction_item.id = "browser_cache_C";
+    cache_junction_item.drive_letter = L'C';
+    cache_junction_item.method = CleanMethod::delete_contents;
+    cache_junction_item.checked = true;
+    cache_junction_item.target_paths = {cache_junction};
+
+    CleanupItem direct_files_item;
+    direct_files_item.id = "win_user_cache_C";
+    direct_files_item.drive_letter = L'C';
+    direct_files_item.method = CleanMethod::delete_contents;
+    direct_files_item.checked = true;
+    direct_files_item.target_paths = {thumb_db, old_log};
+
+    CleanupItem skipped_unchecked;
+    skipped_unchecked.id = "dev_pkg_cache_C";
+    skipped_unchecked.checked = false;
+
+    std::vector<std::pair<size_t, size_t>> step_progress;
+    CleanHooks hooks;
+    hooks.now_filetime_100ns = now;
+
+    const CleanSummary summary = clean_selected_items(
+        {temp_item, skipped_unchecked, cache_junction_item, direct_files_item},
+        hooks,
+        [&](size_t index, size_t total, const CleanupItem&) {
+            step_progress.emplace_back(index, total);
+        });
+
+    EXPECT_EQ(step_progress.size(), 3U);
+    if (step_progress.size() == 3U) {
+        EXPECT_EQ(step_progress[0].first, 0U);
+        EXPECT_EQ(step_progress[0].second, 3U);
+        EXPECT_EQ(step_progress[1].first, 1U);
+        EXPECT_EQ(step_progress[1].second, 3U);
+        EXPECT_EQ(step_progress[2].first, 2U);
+        EXPECT_EQ(step_progress[2].second, 3U);
+    }
+
+    EXPECT_EQ(summary.files_deleted, 5ULL);
+    EXPECT_EQ(summary.files_skipped, 0ULL);
+    EXPECT_EQ(summary.bytes_freed, 1024ULL + 512ULL + 256ULL + 128ULL + 2000ULL);
+
+    EXPECT_TRUE(GetFileAttributesW(stale_ro.c_str()) == INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(empty_sub_file.c_str()) == INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(empty_sub_dir.c_str()) == INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(mixed_old_file.c_str()) == INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(thumb_db.c_str()) == INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(old_log.c_str()) == INVALID_FILE_ATTRIBUTES);
+
+    // Root temp directory, recent files (keeping READONLY), unrelated files, and junction targets must stay intact!
+    EXPECT_TRUE(GetFileAttributesW(temp_dir.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(mixed_sub_dir.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(mixed_fresh_file.c_str()) != INVALID_FILE_ATTRIBUTES);
+    const DWORD fresh_ro_attrs = GetFileAttributesW(fresh_ro.c_str());
+    EXPECT_TRUE(fresh_ro_attrs != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE((fresh_ro_attrs & FILE_ATTRIBUTE_READONLY) != 0);
+    EXPECT_TRUE(GetFileAttributesW(unrelated_db.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(fresh_log.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(secret_file.c_str()) != INVALID_FILE_ATTRIBUTES);
+}
+
+TEST(CleanerDownloads, DeletesOnlyTopLevelMatchingOldInstallers) {
+    SandboxDir sandbox(L"cleaner_downloads");
+    const uint64_t now = get_current_filetime_100ns();
+    const uint64_t age_60d = now - (60ULL * kTicksPerDay);
+    const uint64_t age_30d_plus_1s = now - (30ULL * kTicksPerDay + kTicksPerSecond);
+    const uint64_t age_exact_30d = now - (30ULL * kTicksPerDay);
+    const uint64_t age_5d = now - (5ULL * kTicksPerDay);
+
+    const std::wstring drive_c = join_path(sandbox.path(), L"DriveC");
+    const std::wstring downloads_dir = join_path(drive_c, L"Downloads");
+
+    const std::wstring old_exe = join_path(downloads_dir, L"old_setup.exe");
+    const std::wstring boundary_msi = join_path(downloads_dir, L"boundary_50m.msi");
+    const std::wstring exact_30d_exe = join_path(downloads_dir, L"exact30d.exe");
+    const std::wstring new_exe = join_path(downloads_dir, L"new_setup.exe");
+    const std::wstring small_exe = join_path(downloads_dir, L"small.exe");
+    const std::wstring archive_zip = join_path(downloads_dir, L"archive.zip");
+    const std::wstring nested_exe = join_path(downloads_dir, L"PortableApp\\big_tool.exe");
+    const std::wstring empty_sub = join_path(downloads_dir, L"EmptySubdir");
+
+    ASSERT_TRUE(create_sized_file(old_exe, 60ULL * kMiB, age_60d, true));
+    ASSERT_TRUE(create_sized_file(boundary_msi, 50ULL * kMiB, age_30d_plus_1s, true));
+    ASSERT_TRUE(create_sized_file(exact_30d_exe, 60ULL * kMiB, age_exact_30d, true));
+    ASSERT_TRUE(create_sized_file(new_exe, 60ULL * kMiB, age_5d, true));
+    ASSERT_TRUE(create_sized_file(small_exe, 1ULL * kMiB, age_60d, false));
+    ASSERT_TRUE(create_sized_file(archive_zip, 60ULL * kMiB, age_60d, true));
+    ASSERT_TRUE(create_sized_file(nested_exe, 60ULL * kMiB, age_60d, true));
+    ASSERT_TRUE(create_directories_recursive(empty_sub));
+
+    ScanConfig scan_cfg;
+    scan_cfg.selected_drives = {L'C'};
+    scan_cfg.drive_roots_override = {drive_c};
+    scan_cfg.user_paths.downloads_dir = downloads_dir;
+    scan_cfg.now_filetime_100ns = now;
+    scan_cfg.recycle_query = [](wchar_t) -> uint64_t { return 0ULL; };
+
+    std::vector<CleanupItem> items = scan_cleanup_targets(scan_cfg);
+    CleanupItem* dl = nullptr;
+    for (CleanupItem& item : items) {
+        if (item.id == "downloads_installers_C") {
+            dl = &item;
+            break;
+        }
+    }
+    ASSERT_TRUE(dl != nullptr);
+    dl->checked = true;
+
+    CleanHooks hooks;
+    hooks.now_filetime_100ns = now;
+    const CleanSummary summary = clean_selected_items({*dl}, hooks);
+
+    EXPECT_EQ(summary.files_deleted, 2ULL);
+    EXPECT_EQ(summary.files_skipped, 0ULL);
+    EXPECT_EQ(summary.bytes_freed, 110ULL * kMiB);
+
+    EXPECT_TRUE(GetFileAttributesW(old_exe.c_str()) == INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(boundary_msi.c_str()) == INVALID_FILE_ATTRIBUTES);
+
+    EXPECT_TRUE(GetFileAttributesW(exact_30d_exe.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(new_exe.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(small_exe.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(archive_zip.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(nested_exe.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(empty_sub.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(downloads_dir.c_str()) != INVALID_FILE_ATTRIBUTES);
+}
+
+TEST(CleanerResilience, SkipsLockedFilesWithoutAbortingAndDeletesSiblings) {
+    SandboxDir sandbox(L"cleaner_locked");
+    const uint64_t now = get_current_filetime_100ns();
+    const uint64_t stale_mtime = now - (5ULL * kTicksPerHour);
+
+    const std::wstring temp_dir = join_path(sandbox.path(), L"Temp");
+    const std::wstring locked_file = join_path(temp_dir, L"in_use.tmp");
+    const std::wstring sibling_file = join_path(temp_dir, L"deletable.tmp");
+
+    ASSERT_TRUE(create_sized_file(locked_file, 4096ULL, stale_mtime, false));
+    ASSERT_TRUE(create_sized_file(sibling_file, 2048ULL, stale_mtime, false));
+
+    HANDLE lock_handle = CreateFileW(
+        locked_file.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        0,  // Exclusive: blocks deletion while open
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    ASSERT_TRUE(lock_handle != INVALID_HANDLE_VALUE);
+
+    CleanupItem item;
+    item.id = "user_temp_C";
+    item.drive_letter = L'C';
+    item.method = CleanMethod::delete_contents;
+    item.checked = true;
+    item.min_age_hours = 2ULL;
+    item.target_paths = {temp_dir};
+
+    CleanHooks hooks;
+    hooks.now_filetime_100ns = now;
+    const CleanSummary summary = clean_selected_items({item}, hooks);
+
+    CloseHandle(lock_handle);
+
+    EXPECT_EQ(summary.files_skipped, 1ULL);
+    EXPECT_EQ(summary.files_deleted, 1ULL);
+    EXPECT_EQ(summary.bytes_freed, 2048ULL);
+    EXPECT_TRUE(GetFileAttributesW(sibling_file.c_str()) == INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(GetFileAttributesW(locked_file.c_str()) != INVALID_FILE_ATTRIBUTES);
+}
+
+TEST(CleanerHooks, InvokesRecycleBinAndCleanmgrHooksCleanly) {
+    std::vector<wchar_t> emptied_drives;
+    int cleanmgr_calls = 0;
+
+    CleanupItem rb_ok;
+    rb_ok.id = "recycle_bin_D";
+    rb_ok.drive_letter = L'D';
+    rb_ok.method = CleanMethod::empty_recycle_bin;
+    rb_ok.checked = true;
+    rb_ok.size_bytes = 8192ULL;
+
+    CleanupItem rb_fail;
+    rb_fail.id = "recycle_bin_E";
+    rb_fail.drive_letter = L'E';
+    rb_fail.method = CleanMethod::empty_recycle_bin;
+    rb_fail.checked = true;
+    rb_fail.size_bytes = 4096ULL;
+
+    CleanupItem cm_item;
+    cm_item.id = "windows_old_C";
+    cm_item.drive_letter = L'C';
+    cm_item.method = CleanMethod::open_cleanmgr;
+    cm_item.checked = true;
+    cm_item.size_bytes = 50000ULL;
+
+    CleanHooks hooks;
+    hooks.empty_recycle = [&](wchar_t drive) -> bool {
+        emptied_drives.push_back(drive);
+        return drive == L'D';
+    };
+    hooks.launch_cleanmgr = [&]() -> bool {
+        ++cleanmgr_calls;
+        return true;
+    };
+
+    const CleanSummary summary = clean_selected_items({rb_ok, rb_fail, cm_item}, hooks);
+
+    ASSERT_EQ(emptied_drives.size(), 2U);
+    EXPECT_EQ(emptied_drives[0], L'D');
+    EXPECT_EQ(emptied_drives[1], L'E');
+    EXPECT_EQ(cleanmgr_calls, 1);
+    EXPECT_EQ(summary.bytes_freed, 8192ULL);
+    EXPECT_EQ(summary.files_deleted, 0ULL);
+    EXPECT_EQ(summary.warnings.size(), 1U);
+
+    // Boundary checks on empty_drive_recycle_bin without touching real populated drives
+    EXPECT_FALSE(empty_drive_recycle_bin(L'\0'));
+    EXPECT_FALSE(empty_drive_recycle_bin(L'1'));
+    for (wchar_t ch = L'Z'; ch >= L'A'; --ch) {
+        const std::wstring root = std::wstring(1, ch) + L":\\";
+        if (GetDriveTypeW(root.c_str()) == DRIVE_NO_ROOT_DIR) {
+            EXPECT_FALSE(empty_drive_recycle_bin(ch));
+            break;
+        }
+    }
 }
